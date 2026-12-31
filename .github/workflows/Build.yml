@@ -41,30 +41,39 @@ jobs:
           for k in "${!ICON_SLUGS[@]}"; do
             slug="${ICON_SLUGS[$k]}"
             url="https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/${slug}.svg"
-            echo "Fetching $k from $url"
-            curl -fsSL --retry 3 --max-time 15 "$url" -o "/tmp/${k}.svg"
-            sed -i 's/currentColor/#38BDF8/g' "/tmp/${k}.svg"
-            rsvg-convert -w 64 -h 64 -b '#0F172A' "/tmp/${k}.svg" -o "assets/${k}.png"
+            curl -fsSL --retry 3 --max-time 15 "$url" -o "/tmp/${k}.svg" || true
+            if [ -s "/tmp/${k}.svg" ]; then
+              sed -i 's/currentColor/#38BDF8/g' "/tmp/${k}.svg"
+              rsvg-convert -w 64 -h 64 -b '#0F172A' "/tmp/${k}.svg" -o "assets/${k}.png" || true
+            fi
           done
 
-          # Logo icon from external lucide 'cpu' icon
-          curl -fsSL --retry 3 --max-time 15 "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/cpu.svg" -o "/tmp/logo.svg"
-          sed -i 's/currentColor/#FFFFFF/g' "/tmp/logo.svg"
-          rsvg-convert -w 64 -h 64 -b '#2563EB' "/tmp/logo.svg" -o "assets/logo.png"
+          curl -fsSL --retry 3 --max-time 15 "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/cpu.svg" -o "/tmp/logo.svg" || true
+          if [ -s "/tmp/logo.svg" ]; then
+            sed -i 's/currentColor/#FFFFFF/g' "/tmp/logo.svg"
+            rsvg-convert -w 64 -h 64 -b '#2563EB' "/tmp/logo.svg" -o "assets/logo.png" || true
+          fi
 
           cat <<'PYEOF' > /tmp/icons_to_h.py
-          from PIL import Image
+          from PIL import Image, ImageDraw
+          import os
 
           names = ["logo","files","notes","calc","term","settings","clock","wifi","users","market","power","all"]
           with open("src/icons_pack.h", "w") as f:
               f.write("#ifndef ICONS_PACK_H\n#define ICONS_PACK_H\n#include <stdint.h>\n")
               f.write("#define ICON_SZ 32\n")
               for name in names:
-                  img = Image.open(f"assets/{name}.png").convert("RGBA").resize((32, 32))
+                  p = f"assets/{name}.png"
+                  if os.path.exists(p) and os.path.getsize(p) > 0:
+                      img = Image.open(p).convert("RGBA").resize((32, 32))
+                  else:
+                      img = Image.new("RGBA", (32, 32), (15, 23, 42, 255))
+                      d = ImageDraw.Draw(img)
+                      d.rectangle([4, 4, 28, 28], outline=(56, 189, 248, 255), width=2)
                   px = list(img.getdata())
                   f.write(f"static const uint32_t ICO_{name.upper()}[32*32] = {{\n")
                   for i, (r, g, b, a) in enumerate(px):
-                      val = (a << 24) | (r << 16) | (g << 8) | b
+                      val = (0xFF << 24) | (r << 16) | (g << 8) | b
                       f.write(f"0x{val:08X}U,")
                       if (i + 1) % 8 == 0:
                           f.write("\n")
@@ -76,7 +85,7 @@ jobs:
           PYEOF
           python3 /tmp/icons_to_h.py
 
-          cp assets/logo.png iso/system/ico.png
+          cp assets/logo.png iso/system/ico.png 2>/dev/null || true
           echo "WELCOME TO DYANO STORAGE" > iso/storage/home/notes.txt
 
           cat <<'EOF' > iso/bin/dy_pkg.cfg
@@ -171,7 +180,7 @@ jobs:
 
           typedef struct {
               char name[16];
-              char pass[12];
+              char pass[16];
           } user_acc_t;
 
           static uint8_t* fb_phys = 0;
@@ -212,14 +221,14 @@ jobs:
               "/system/apps"
           };
           static int save_dir_sel = 0;
-          static char note_buf[96] = "DYANO";
-          static int note_len = 5;
+          static char note_buf[96] = "";
+          static int note_len = 0;
 
           static user_acc_t users[4] = {
-              {"DYANO", "1234"},
-              {"HAZEM", "2026"},
-              {"GUEST", "0000"},
-              {"", ""}
+              {"U0", "1234"},
+              {"U1", "2026"},
+              {"U2", "0000"},
+              {"U3", "4444"}
           };
           static int active_user = 0, user_count = 3;
           static int wifi_sel = 0, wifi_connected = 1;
@@ -232,6 +241,10 @@ jobs:
 
           static int pass_len = 0;
           static char pass_buf[16] = "";
+          static int pass_err = 0;
+          static int new_pass_mode = 0;
+          static char new_pass_buf[16] = "";
+          static int new_pass_len = 0;
 
           static int calc_acc = 0, calc_cur = 0, calc_op = 0, calc_has_op = 0, calc_err = 0;
           static char calc_disp[24] = "0";
@@ -247,15 +260,21 @@ jobs:
           static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
           static void delay(volatile uint32_t n){ while(n--){} }
 
+          static void vga_fallback_msg(const char* msg){
+              volatile uint16_t* vga = (volatile uint16_t*)0xB8000;
+              for(int i=0;i<80*25;i++) vga[i] = (0x1F << 8) | ' ';
+              for(int i=0;msg[i] && i<78;i++) vga[80*12 + i] = (0x1F << 8) | (uint8_t)msg[i];
+          }
+
           static void tone(uint32_t hz, uint32_t dur){
               if(!sound_on || hz == 0) return;
               uint32_t d = 1193180 / hz;
               outb(0x43, 0xB6); outb(0x42, d & 0xFF); outb(0x42, (d >> 8) & 0xFF);
               uint8_t t = inb(0x61); outb(0x61, t | 3); delay(dur); outb(0x61, t & 0xFC);
           }
-          static void sound_click(void){ tone(1046, 90000); }
-          static void sound_ok(void){ tone(880, 180000); }
-          static void sound_err(void){ tone(220, 450000); }
+          static void sound_click(void){ tone(1046, 65000); }
+          static void sound_ok(void){ tone(880, 130000); }
+          static void sound_err(void){ tone(220, 300000); }
 
           static void str_copy(char* dst, const char* src){ int i=0; while(src[i]){ dst[i]=src[i]; i++; } dst[i]=0; }
           static int str_eq(const char* a, const char* b){ int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==0&&b[i]==0; }
@@ -279,18 +298,12 @@ jobs:
 
           static void init_fs(void){
               if(fs_count > 0) return;
-              fs_add("/system", "", 1);
-              fs_add("/system/apps", "", 1);
-              fs_add("/system/ico.png", "PNG", 0);
-              fs_add("/system/kernel.ro", "RO", 0);
-              fs_add("/bin", "", 1);
-              fs_add("/bin/dy_pkg.cfg", "CFG", 0);
-              fs_add("/storage/home", "", 1);
-              fs_add("/storage/home/apps", "", 1);
-              fs_add("/storage/home/downloads", "", 1);
-              fs_add("/storage/home/dcim", "", 1);
-              fs_add("/storage/home/custom", "", 1);
-              fs_add("/storage/home/notes.txt", "DYANO", 0);
+              fs_add("/system", "", 1); fs_add("/system/apps", "", 1);
+              fs_add("/system/ico.png", "PNG", 0); fs_add("/system/kernel.ro", "RO", 0);
+              fs_add("/bin", "", 1); fs_add("/bin/dy_pkg.cfg", "CFG", 0);
+              fs_add("/storage/home", "", 1); fs_add("/storage/home/apps", "", 1);
+              fs_add("/storage/home/downloads", "", 1); fs_add("/storage/home/dcim", "", 1);
+              fs_add("/storage/home/custom", "", 1); fs_add("/storage/home/notes.txt", "", 0);
           }
 
           static void term_push(const char* s){
@@ -308,9 +321,7 @@ jobs:
           static void exec_term_cmd(const char* cmd){
               char line[64]="> "; int k=2; for(int i=0;cmd[i]&&k<60;i++) line[k++]=cmd[i]; line[k]=0;
               term_push(line);
-              if(str_eq(cmd,"help")) term_push("LS CD PWD CAT TOUCH WRITE CLEAR");
-              else if(str_eq(cmd,"pwd")) term_push(cwd);
-              else if(str_eq(cmd,"clear")) term_line_count=0;
+              if(str_eq(cmd,"clear")) term_line_count=0;
               else if(str_eq(cmd,"ls")){
                   int n=0; for(int i=0;i<fs_count&&n<4;i++) if(str_starts(fs[i].path,cwd)&&!str_eq(fs[i].path,cwd)){ term_push(fs[i].path); n++; }
               } else if(str_starts(cmd,"cd ")){ str_copy(cwd,cmd+3); fs_add(cwd,"",1); term_push(cwd); }
@@ -322,10 +333,6 @@ jobs:
                   char p[56]; int o=0; for(int i=0;cwd[i];i++) p[o++]=cwd[i];
                   const char* s="/term.txt"; for(int i=0;s[i];i++) p[o++]=s[i]; p[o]=0;
                   fs_add(p,cmd+6,0); sound_ok(); term_push("OK");
-              } else if(str_starts(cmd,"cat ")){
-                  int found=0;
-                  for(int i=0;i<fs_count;i++) if(!fs[i].is_dir && str_eq(fs[i].path,"/storage/home/notes.txt")){ term_push(fs[i].content); found=1; break; }
-                  if(!found) term_push("ERR");
               } else { sound_err(); term_push("?"); }
           }
 
@@ -357,8 +364,7 @@ jobs:
           static void blit_pack(int idx, int dx, int dy, int dw, int dh){
               const uint32_t* src = ICON_TABLE[idx];
               for(int j=0;j<dh;j++){ uint32_t sy=(j*ICON_SZ)/dh;
-                  for(int i=0;i<dw;i++){ uint32_t sx=(i*ICON_SZ)/dw; uint32_t argb=src[sy*ICON_SZ+sx];
-                      if(((argb>>24)&0xFF)>25) px(dx+i,dy+j,argb&0x00FFFFFF); } }
+                  for(int i=0;i<dw;i++){ uint32_t sx=(i*ICON_SZ)/dw; px(dx+i,dy+j,src[sy*ICON_SZ+sx]&0x00FFFFFF); } }
           }
 
           static uint8_t glyph(char ch,int row){
@@ -385,22 +391,15 @@ jobs:
                   case 'C':{static uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};return g[row];}
                   case 'D':{static uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};return g[row];}
                   case 'E':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};return g[row];}
-                  case 'F':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};return g[row];}
                   case 'H':{static uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
-                  case 'I':{static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};return g[row];}
                   case 'K':{static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11};return g[row];}
                   case 'L':{static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F};return g[row];}
-                  case 'M':{static uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11};return g[row];}
                   case 'N':{static uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11};return g[row];}
                   case 'O':{static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
-                  case 'P':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};return g[row];}
                   case 'R':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};return g[row];}
                   case 'S':{static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};return g[row];}
                   case 'T':{static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04};return g[row];}
                   case 'U':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
-                  case 'W':{static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11};return g[row];}
-                  case 'X':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};return g[row];}
-                  case 'Y':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04};return g[row];}
                   default: return 0;
               }
           }
@@ -410,41 +409,61 @@ jobs:
           static int clicked(int x,int y,int w,int h){ if(mbtn&&!prev_btn&&mx>=x&&mx<=x+w&&my>=y&&my<=y+h){ sound_click(); return 1; } return 0; }
           static int hovered(int x,int y,int w,int h){ return mx>=x&&mx<=x+w&&my>=y&&my<=y+h; }
 
-          static void mouse_wait(int t){ uint32_t k=40000; if(t==0) while(k--&&!(inb(0x64)&1)){} else while(k--&&(inb(0x64)&2)){} }
-          static void mouse_write(uint8_t v){ mouse_wait(1); outb(0x64,0xD4); mouse_wait(1); outb(0x60,v); }
-          static uint8_t mouse_read(void){ mouse_wait(0); return inb(0x60); }
+          static int mouse_wait(int t){ uint32_t k=6000; if(t==0) while(k--&&!(inb(0x64)&1)){} else while(k--&&(inb(0x64)&2)){} return k>0; }
+          static void mouse_write(uint8_t v){ if(!mouse_wait(1)) return; outb(0x64,0xD4); if(!mouse_wait(1)) return; outb(0x60,v); }
+          static uint8_t mouse_read(void){ if(!mouse_wait(0)) return 0; return inb(0x60); }
           static void mouse_init(void){
-              mouse_wait(1); outb(0x64,0xA8); mouse_wait(1); outb(0x64,0x20);
-              uint8_t st=mouse_read()|2; mouse_wait(1); outb(0x64,0x60); mouse_wait(1); outb(0x60,st);
+              if(!mouse_wait(1)) return; outb(0x64,0xA8);
+              if(!mouse_wait(1)) return; outb(0x64,0x20);
+              uint8_t st=mouse_read()|2;
+              if(!mouse_wait(1)) return; outb(0x64,0x60);
+              if(!mouse_wait(1)) return; outb(0x60,st);
               mouse_write(0xF6); mouse_read(); mouse_write(0xF4); mouse_read();
           }
 
           static char sc_char(uint8_t sc){
               if(sc>=0x02&&sc<=0x0A) return '1'+(sc-0x02);
               if(sc==0x0B) return '0'; if(sc==0x39) return ' '; if(sc==0x27) return '/';
-              if(sc==0x1E) return 'A'; if(sc==0x2E) return 'C'; if(sc==0x20) return 'D';
-              if(sc==0x12) return 'E'; if(sc==0x23) return 'H'; if(sc==0x26) return 'L';
-              if(sc==0x31) return 'N'; if(sc==0x18) return 'O'; if(sc==0x13) return 'R';
-              if(sc==0x1F) return 'S'; if(sc==0x14) return 'T'; if(sc==0x16) return 'U';
+              if(sc==0x1E) return 'A'; if(sc==0x30) return 'B'; if(sc==0x2E) return 'C'; if(sc==0x20) return 'D';
+              if(sc==0x12) return 'E'; if(sc==0x21) return 'F'; if(sc==0x22) return 'G'; if(sc==0x23) return 'H';
+              if(sc==0x17) return 'I'; if(sc==0x24) return 'J'; if(sc==0x25) return 'K'; if(sc==0x26) return 'L';
+              if(sc==0x32) return 'M'; if(sc==0x31) return 'N'; if(sc==0x18) return 'O'; if(sc==0x19) return 'P';
+              if(sc==0x10) return 'Q'; if(sc==0x13) return 'R'; if(sc==0x1F) return 'S'; if(sc==0x14) return 'T';
+              if(sc==0x16) return 'U'; if(sc==0x2F) return 'V'; if(sc==0x11) return 'W'; if(sc==0x2D) return 'X';
+              if(sc==0x15) return 'Y'; if(sc==0x2C) return 'Z';
               return 0;
+          }
+
+          static void submit_lock_pass(void){
+              pass_buf[pass_len]=0;
+              if(str_eq(pass_buf, users[active_user].pass)){
+                  pass_err=0; pass_len=0; pass_buf[0]=0; sound_ok(); stage=STAGE_DESKTOP;
+              } else {
+                  pass_err=1; pass_len=0; pass_buf[0]=0; sound_err();
+              }
           }
 
           static void poll_input(void){
               prev_btn=mbtn;
               static uint8_t cyc=0; static int8_t pkt[3];
-              while(inb(0x64)&1){
+              int guard=0;
+              while((inb(0x64)&1) && guard++<64){
                   uint8_t st=inb(0x64), d=inb(0x60);
                   if(st&0x20){ pkt[cyc++]=(int8_t)d; if(cyc==3){ cyc=0; mbtn=pkt[0]&1; mx+=pkt[1]; my-=pkt[2]; if(mx<0)mx=0; if(my<0)my=0; if(mx>=640)mx=639; if(my>=480)my=479; } }
                   else if(!(d&0x80)){
                       if(stage==STAGE_LOCK){
-                          if(d==0x0E&&pass_len>0) pass_buf[--pass_len]=0;
-                          else if(d==0x1C){ if(str_eq(pass_buf,users[active_user].pass)){ sound_ok(); stage=STAGE_DESKTOP; } else { sound_err(); pass_len=0; pass_buf[0]=0; } }
-                          else if(d>=0x02&&d<=0x0B&&pass_len<12){ char dig[10]="1234567890"; pass_buf[pass_len++]=dig[d-0x02]; pass_buf[pass_len]=0; }
-                      } else if(stage==STAGE_DESKTOP&&active_win==2){
-                          if(d==0x0E&&note_len>0) note_buf[--note_len]=0;
+                          if(d==0x0E && pass_len>0){ pass_buf[--pass_len]=0; pass_err=0; }
+                          else if(d==0x1C) submit_lock_pass();
+                          else { char ch=sc_char(d); if(ch && pass_len<15){ pass_buf[pass_len++]=ch; pass_buf[pass_len]=0; pass_err=0; } }
+                      } else if(stage==STAGE_DESKTOP && active_win==8 && new_pass_mode){
+                          if(d==0x0E && new_pass_len>0) new_pass_buf[--new_pass_len]=0;
+                          else if(d==0x1C){ new_pass_buf[new_pass_len]=0; if(new_pass_len>0) str_copy(users[active_user].pass, new_pass_buf); new_pass_mode=0; new_pass_len=0; sound_ok(); }
+                          else { char ch=sc_char(d); if(ch && new_pass_len<15){ new_pass_buf[new_pass_len++]=ch; new_pass_buf[new_pass_len]=0; } }
+                      } else if(stage==STAGE_DESKTOP && active_win==2){
+                          if(d==0x0E && note_len>0) note_buf[--note_len]=0;
                           else { char ch=sc_char(d); if(ch&&note_len<64){ note_buf[note_len++]=ch; note_buf[note_len]=0; } }
-                      } else if(stage==STAGE_DESKTOP&&active_win==4){
-                          if(d==0x0E&&term_cmd_len>0) term_cmd[--term_cmd_len]=0;
+                      } else if(stage==STAGE_DESKTOP && active_win==4){
+                          if(d==0x0E && term_cmd_len>0) term_cmd[--term_cmd_len]=0;
                           else if(d==0x1C){ term_cmd[term_cmd_len]=0; exec_term_cmd(term_cmd); term_cmd_len=0; term_cmd[0]=0; }
                           else { char ch=sc_char(d); if(ch&&term_cmd_len<48){ term_cmd[term_cmd_len++]=ch; term_cmd[term_cmd_len]=0; } }
                       }
@@ -459,60 +478,60 @@ jobs:
 
           static void draw_splash(void){
               rect(0,0,640,480,0x090D16); blit_pack(0,288,148,64,64);
-              text(286,222,"DYANO OS",0x38BDF8);
               rect(170,244,300,14,0x1E293B); border(170,244,300,14,0x38BDF8);
               rect(172,246,(296*splash_pct)/100,10,0x2563EB);
-              if(splash_pct<100){ splash_pct+=6; delay(120000); }
+              if(splash_pct<100){ splash_pct+=8; delay(50000); }
               else { sound_ok(); init_fs(); stage = install_done ? STAGE_BOOT_MENU : STAGE_SETUP; }
           }
 
           static void draw_boot_menu(void){
               rect(0,0,640,480,0x090D16); blit_pack(0,288,44,64,64);
-              rect(180,130,280,58,0x2563EB); blit_pack(5,194,143,32,32); text(240,156,"DYANO OS",0xFFFFFF);
-              rect(180,202,280,58,0x1E293B); blit_pack(1,194,215,32,32); text(240,228,"SETUP",0xFFFFFF);
-              rect(180,274,280,58,0x7F1D1D); blit_pack(10,194,287,32,32); text(240,300,"POWER OFF",0xFFFFFF);
-              if(clicked(180,130,280,58)) stage=STAGE_LOCK;
+              rect(180,130,280,58,0x2563EB); blit_pack(5,304,143,32,32);
+              rect(180,202,280,58,0x1E293B); blit_pack(1,304,215,32,32);
+              rect(180,274,280,58,0x7F1D1D); blit_pack(10,304,287,32,32);
+              if(clicked(180,130,280,58)){ pass_len=0; pass_buf[0]=0; pass_err=0; stage=STAGE_LOCK; }
               if(clicked(180,202,280,58)) stage=STAGE_SETUP;
               if(clicked(180,274,280,58)) __asm__ volatile("cli; hlt");
               draw_cursor();
           }
 
           static void draw_setup(void){
-              rect(0,0,640,480,0x0F172A); rect(0,0,140,480,0x111827);
-              blit_pack(0,54,14,32,32);
+              rect(0,0,640,480,0x0F172A); rect(0,0,116,480,0x111827);
+              blit_pack(0,42,14,32,32);
               int icons[5]={7,1,8,5,2};
-              const char* lbls[5]={"WIFI","FILES","USERS","SET","INSTALL"};
-              for(int i=0;i<5;i++){
-                  rect(12,76+i*62,116,48,setup_step==i?0x2563EB:0x1E293B);
-                  blit_pack(icons[i],18,86+i*62,28,28); text(52,98+i*62,lbls[i],0xFFFFFF);
-                  if(clicked(12,76+i*62,116,48)) setup_step=i;
-              }
-              rect(156,28,464,384,0x1E293B); border(156,28,464,384,0x38BDF8);
+              for(int i=0;i<5;i++){ rect(18,76+i*62,80,48,setup_step==i?0x2563EB:0x1E293B); blit_pack(icons[i],42,84+i*62,32,32); if(clicked(18,76+i*62,80,48)) setup_step=i; }
+              rect(136,28,484,384,0x1E293B); border(136,28,484,384,0x38BDF8);
               if(setup_step==4){
-                  rect(190,180,396,28,0x0F172A); rect(190,180,(396*install_pct)/100,28,0x22C55E);
-                  if(install_pct<100){ install_pct+=6; delay(90000); } else { install_done=1; splash_pct=0; sound_ok(); stage=STAGE_BOOT_MENU; }
+                  rect(180,180,396,28,0x0F172A); rect(180,180,(396*install_pct)/100,28,0x22C55E);
+                  if(install_pct<100){ install_pct+=8; delay(45000); } else { install_done=1; splash_pct=0; sound_ok(); stage=STAGE_BOOT_MENU; }
               } else {
-                  int grid[4]={7,1,8,5}; blit_pack(grid[setup_step],356,176,64,64);
-                  text(364,252,lbls[setup_step],0x38BDF8);
+                  int grid[4]={7,1,8,5}; blit_pack(grid[setup_step],346,176,64,64);
               }
-              rect(490,426,130,38,0x2563EB); text(552,442,">",0xFFFFFF);
+              rect(490,426,130,38,0x2563EB); blit_pack(11,539,429,32,32);
               if(clicked(490,426,130,38) && setup_step<4) setup_step++;
               draw_cursor();
           }
 
           static void draw_lock(void){
-              rect(0,0,640,480,0x0B132B); blit_pack(8,288,80,64,64);
-              text(298,154,users[active_user].name,0x38BDF8);
-              rect(210,172,220,34,0x1E293B); border(210,172,220,34,0x38BDF8); text(230,186,pass_buf,0xFFFFFF);
-              rect(270,218,100,36,0x2563EB); blit_pack(5,278,222,28,28); text(314,233,"OK",0xFFFFFF);
-              if(clicked(270,218,100,36)){ if(str_eq(pass_buf,users[active_user].pass)){ sound_ok(); stage=STAGE_DESKTOP; } else { sound_err(); pass_len=0; pass_buf[0]=0; } }
+              rect(0,0,640,480,0x0B132B);
+              for(int i=0;i<user_count;i++){
+                  int ux=212+i*76;
+                  rect(ux,46,64,64,active_user==i?0x2563EB:0x1E293B);
+                  blit_pack(8,ux+16,62,32,32);
+                  if(clicked(ux,46,64,64)){ active_user=i; pass_len=0; pass_buf[0]=0; pass_err=0; }
+              }
+              rect(190,156,260,42,0x1E293B);
+              border(190,156,260,42,pass_err?0xEF4444:0x38BDF8);
+              text(206,174,pass_buf,0xFFFFFF);
+              rect(270,214,100,42,0x2563EB); blit_pack(5,304,219,32,32);
+              if(clicked(270,214,100,42)) submit_lock_pass();
               draw_cursor();
           }
 
           static void draw_recovery(void){
               rect(0,0,640,480,0x091A2C); blit_pack(5,288,60,64,64);
-              rect(190,160,260,54,0x16A34A); blit_pack(1,206,173,28,28); text(248,184,"STORAGE",0xFFFFFF);
-              rect(190,230,260,54,0x2563EB); blit_pack(0,206,243,28,28); text(248,254,"DESKTOP",0xFFFFFF);
+              rect(190,160,260,54,0x16A34A); blit_pack(1,304,171,32,32);
+              rect(190,230,260,54,0x2563EB); blit_pack(0,304,241,32,32);
               if(clicked(190,160,260,54)){ init_fs(); sound_ok(); }
               if(clicked(190,230,260,54)) stage=STAGE_DESKTOP;
               draw_cursor();
@@ -522,42 +541,36 @@ jobs:
               read_rtc();
               rect(0,0,640,480,dark_theme?0x0F172A:0x1E3A8A);
 
+              // TOP BAR (icons + clock + wifi + power)
               rect(0,0,640,34,0x090D16);
-              blit_pack(0,6,4,26,26);
+              blit_pack(0,6,3,28,28);
               int top_ids[4]={1,2,3,4};
-              const char* top_lbl[4]={"FL","NT","CA","TM"};
-              for(int i=0;i<4;i++){
-                  int bx=38+i*56;
-                  rect(bx,4,52,26,active_win==top_ids[i]?0x2563EB:0x1E293B);
-                  blit_pack(top_ids[i],bx+2,6,22,22); text(bx+28,14,top_lbl[i],0xFFFFFF);
-                  if(clicked(bx,4,52,26)) active_win=(active_win==top_ids[i])?0:top_ids[i];
-              }
+              for(int i=0;i<4;i++){ int bx=42+i*38; rect(bx,3,32,28,active_win==top_ids[i]?0x2563EB:0x1E293B); blit_pack(top_ids[i],bx+2,3,28,28); if(clicked(bx,3,32,28)) active_win=(active_win==top_ids[i])?0:top_ids[i]; }
               char t[8]="00:00"; t[0]='0'+(rtc_h/10); t[1]='0'+(rtc_h%10); t[3]='0'+(rtc_m/10); t[4]='0'+(rtc_m%10);
-              text(448,14,t,0x38BDF8);
-              blit_pack(7,484,5,24,24);
-              rect(514,13,8,8,wifi_connected?0x4ADE80:0xDC2626);
-              rect(530,4,104,26,0x7F1D1D); blit_pack(10,534,6,22,22); text(564,14,"POWER",0xFFFFFF);
-              if(clicked(530,4,104,26)){ power_menu_open=!power_menu_open; all_apps_open=0; }
+              text(476,14,t,0x38BDF8);
+              blit_pack(7,522,3,28,28);
+              rect(556,13,8,8,wifi_connected?0x4ADE80:0xDC2626);
+              rect(576,3,56,28,0x7F1D1D); blit_pack(10,590,3,28,28);
+              if(clicked(576,3,56,28)){ power_menu_open=!power_menu_open; all_apps_open=0; }
 
+              // WINDOW
               if(active_win>0){
                   int wx=72, wy=42, ww=496, wh=266;
                   rect(wx,wy,ww,wh,0x1E293B); border(wx,wy,ww,wh,0x38BDF8);
-                  rect(wx,wy,ww,32,0x090D16); blit_pack(active_win,wx+6,wy+3,26,26);
-                  const char* wnames[10]={"","FILES","NOTES","CALC","TERM","SET","CLOCK","WIFI","USERS","MARKET"};
-                  text(wx+40,wy+13,wnames[active_win],0xFFFFFF);
-                  rect(wx+ww-32,wy+4,26,24,0xDC2626); text(wx+ww-22,wy+13,"X",0xFFFFFF);
+                  rect(wx,wy,ww,32,0x090D16); blit_pack(active_win,wx+6,wy+2,28,28);
+                  rect(wx+ww-32,wy+4,26,24,0xDC2626); blit_pack(10,wx+ww-29,wy+6,20,20);
                   if(clicked(wx+ww-32,wy+4,26,24)) active_win=0;
 
-                  if(active_win==1){
-                      rect(wx+12,wy+38,80,28,0x2563EB); blit_pack(1,wx+16,wy+41,22,22); text(wx+44,wy+49,"HOME",0xFFFFFF);
-                      rect(wx+98,wy+38,76,28,0x334155); blit_pack(5,wx+102,wy+41,22,22); text(wx+130,wy+49,"SYS",0xFFFFFF);
-                      rect(wx+180,wy+38,52,28,0x16A34A); text(wx+203,wy+49,"+",0xFFFFFF);
-                      if(clicked(wx+12,wy+38,80,28)) str_copy(cwd,"/storage/home");
-                      if(clicked(wx+98,wy+38,76,28)) str_copy(cwd,"/system");
-                      if(clicked(wx+180,wy+38,52,28)){
+                  if(active_win==1){ // FILES
+                      rect(wx+12,wy+38,44,28,0x2563EB); blit_pack(1,wx+20,wy+38,28,28);
+                      rect(wx+64,wy+38,44,28,0x334155); blit_pack(5,wx+72,wy+38,28,28);
+                      rect(wx+116,wy+38,44,28,0x16A34A); blit_pack(11,wx+124,wy+38,28,28);
+                      if(clicked(wx+12,wy+38,44,28)) str_copy(cwd,"/storage/home");
+                      if(clicked(wx+64,wy+38,44,28)) str_copy(cwd,"/system");
+                      if(clicked(wx+116,wy+38,44,28)){
                           char p[56]="/storage/home/file0.txt";
                           if(str_starts(cwd,"/system")) str_copy(p,"/system/apps/app0.txt");
-                          p[18]='0'+(new_file_seq++); fs_add(p,"OK",0); sound_ok();
+                          p[18]='0'+(new_file_seq++); fs_add(p,"",0); sound_ok();
                       }
                       int y=74;
                       for(int i=0;i<fs_count && y<wy+wh-24;i++){
@@ -568,15 +581,15 @@ jobs:
                               y+=22;
                           }
                       }
-                  } else if(active_win==2){
-                      for(int i=0;i<6;i++){ int bx=wx+12+i*78; rect(bx,wy+38,72,26,save_dir_sel==i?0x2563EB:0x0F172A); text(bx+18,wy+48,i==0?"HOME":i==1?"APPS":i==2?"DL":i==3?"DCIM":i==4?"CUST":"SYS",0xFFFFFF); if(clicked(bx,wy+38,72,26)) save_dir_sel=i; }
-                      rect(wx+12,wy+72,472,130,0x0F172A); border(wx+12,wy+72,472,130,0x334155);
-                      text(wx+22,wy+88,save_dirs[save_dir_sel],0x38BDF8); text(wx+22,wy+114,note_buf,0xFFFFFF);
-                      rect(wx+12,wy+212,110,36,0x16A34A); blit_pack(2,wx+18,wy+217,26,26); text(wx+52,wy+227,"SAVE",0xFFFFFF);
-                      rect(wx+130,wy+212,72,36,0xDC2626); text(wx+163,wy+227,"CLR",0xFFFFFF);
-                      if(clicked(wx+12,wy+212,110,36)){ char p[56]; int o=0; const char* d=save_dirs[save_dir_sel]; const char* s="/notes.txt"; for(int i=0;d[i];i++) p[o++]=d[i]; for(int i=0;s[i];i++) p[o++]=s[i]; p[o]=0; fs_add(p,note_buf,0); sound_ok(); }
-                      if(clicked(wx+130,wy+212,72,36)){ note_len=0; note_buf[0]=0; }
-                  } else if(active_win==3){
+                  } else if(active_win==2){ // NOTES
+                      for(int i=0;i<6;i++){ int bx=wx+12+i*78; rect(bx,wy+38,72,28,save_dir_sel==i?0x2563EB:0x0F172A); blit_pack(i==5?5:1,bx+22,wy+38,28,28); if(clicked(bx,wy+38,72,28)) save_dir_sel=i; }
+                      rect(wx+12,wy+74,472,126,0x0F172A); border(wx+12,wy+74,472,126,0x334155);
+                      text(wx+22,wy+92,note_buf,0xFFFFFF);
+                      rect(wx+12,wy+210,96,38,0x16A34A); blit_pack(2,wx+44,wy+213,32,32);
+                      rect(wx+118,wy+210,64,38,0xDC2626); blit_pack(10,wx+134,wy+213,32,32);
+                      if(clicked(wx+12,wy+210,96,38)){ char p[56]; int o=0; const char* d=save_dirs[save_dir_sel]; const char* s="/notes.txt"; for(int i=0;d[i];i++) p[o++]=d[i]; for(int i=0;s[i];i++) p[o++]=s[i]; p[o]=0; fs_add(p,note_buf,0); sound_ok(); }
+                      if(clicked(wx+118,wy+210,64,38)){ note_len=0; note_buf[0]=0; }
+                  } else if(active_win==3){ // CALC
                       rect(wx+14,wy+38,468,36,0x090D16); border(wx+14,wy+38,468,36,0x38BDF8); text(wx+28,wy+52,calc_disp,0x4ADE80);
                       const char* rows[4][4]={{"7","8","9","/"},{"4","5","6","*"},{"1","2","3","-"},{"C","0","=","+"}};
                       for(int r=0;r<4;r++) for(int c=0;c<4;c++){
@@ -585,69 +598,68 @@ jobs:
                           rect(bx,by,90,36,bg); text(bx+42,by+15,lbl,0xFFFFFF); if(clicked(bx,by,90,36)) calc_press(lbl[0]);
                       }
                       rect(wx+410,wy+82,72,162,0x334155); text(wx+436,wy+160,"+/-",0xFFFFFF); if(clicked(wx+410,wy+82,72,162)) calc_press('N');
-                  } else if(active_win==4){
+                  } else if(active_win==4){ // TERM
                       rect(wx+12,wy+38,472,172,0x020617); border(wx+12,wy+38,472,172,0x334155);
                       for(int i=0;i<term_line_count;i++) text(wx+20,wy+48+i*24,term_lines[i],0xE2E8F0);
                       rect(wx+12,wy+218,472,34,0x090D16); border(wx+12,wy+218,472,34,0x38BDF8);
                       text(wx+20,wy+232,">",0x4ADE80); text(wx+32,wy+232,term_cmd,0xFFFFFF);
-                  } else if(active_win==5){
+                  } else if(active_win==5){ // SETTINGS
                       int st[6]={1,3,7,8,6,9};
                       for(int i=0;i<6;i++){ int bx=wx+12+i*79; rect(bx,wy+38,72,34,settings_tab==i?0x2563EB:0x0F172A); blit_pack(st[i],bx+22,wy+41,28,28); if(clicked(bx,wy+38,72,34)) settings_tab=i; }
                       int aw[8]={1,2,3,4,6,7,8,9};
-                      const char* al[8]={"FILES","NOTES","CALC","TERM","CLOCK","WIFI","USERS","MKT"};
-                      for(int i=0;i<8;i++){ int bx=wx+24+(i%4)*116, by=wy+84+(i/4)*82; blit_pack(aw[i],bx+16,by,48,48); text(bx+20,by+54,al[i],0xFFFFFF); if(clicked(bx,by,84,68)) active_win=aw[i]; }
-                  } else if(active_win==6){
+                      for(int i=0;i<8;i++){ int bx=wx+32+(i%4)*116, by=wy+88+(i/4)*82; blit_pack(aw[i],bx,by,64,64); if(clicked(bx,by,64,64)) active_win=aw[i]; }
+                  } else if(active_win==6){ // CLOCK
                       circle(wx+140,wy+152,66,0x2563EB); circle(wx+140,wy+152,60,0x0F172A);
                       rect(wx+138,wy+98,4,54,0xFFFFFF); rect(wx+140,wy+150,44,4,0x38BDF8);
                       char ts[10]="00:00:00"; ts[0]='0'+(rtc_h/10); ts[1]='0'+(rtc_h%10); ts[3]='0'+(rtc_m/10); ts[4]='0'+(rtc_m%10); ts[6]='0'+(rtc_s/10); ts[7]='0'+(rtc_s%10);
                       text(wx+250,wy+146,ts,0x4ADE80);
-                  } else if(active_win==7){
-                      for(int i=0;i<4;i++){ rect(wx+16,wy+46+i*48,464,40,wifi_sel==i?0x2563EB:0x0F172A); blit_pack(7,wx+24,wy+52,28,28); text(wx+64,wy+63,i==0?"HOME_WIFI":i==1?"DYANO_AP":i==2?"WE_4G":"GUEST",0xFFFFFF); if(clicked(wx+16,wy+46+i*48,464,40)){ wifi_sel=i; wifi_connected=1; sound_ok(); } }
-                  } else if(active_win==8){
-                      for(int i=0;i<user_count;i++){ rect(wx+16,wy+48+i*50,360,42,active_user==i?0x16A34A:0x0F172A); blit_pack(8,wx+24,wy+55,28,28); text(wx+64,wy+66,users[i].name,0xFFFFFF); if(clicked(wx+16,wy+48+i*50,360,42)) active_user=i; }
-                  } else if(active_win==9){
-                      blit_pack(9,wx+216,wy+92,64,64); text(wx+232,wy+168,"SOON",0x38BDF8);
+                  } else if(active_win==7){ // WIFI
+                      for(int i=0;i<4;i++){ rect(wx+16,wy+46+i*48,464,40,wifi_sel==i?0x2563EB:0x0F172A); blit_pack(7,wx+24,wy+52,28,28); if(clicked(wx+16,wy+46+i*48,464,40)){ wifi_sel=i; wifi_connected=1; sound_ok(); } }
+                  } else if(active_win==8){ // USERS + SET REAL PASSWORD
+                      for(int i=0;i<user_count;i++){ rect(wx+16,wy+46+i*44,240,36,active_user==i?0x16A34A:0x0F172A); blit_pack(8,wx+24,wy+50,28,28); if(clicked(wx+16,wy+46+i*44,240,36)) active_user=i; }
+                      rect(wx+272,wy+46,208,38,0x0F172A); border(wx+272,wy+46,208,38,new_pass_mode?0x4ADE80:0x38BDF8);
+                      text(wx+284,wy+61,new_pass_mode?new_pass_buf:users[active_user].pass,0xFFFFFF);
+                      rect(wx+272,wy+94,98,36,0x2563EB); blit_pack(5,wx+305,wy+98,28,28);
+                      rect(wx+382,wy+94,98,36,0x334155); blit_pack(8,wx+415,wy+98,28,28);
+                      if(clicked(wx+272,wy+94,98,36)){ new_pass_mode=1; new_pass_len=0; new_pass_buf[0]=0; }
+                      if(clicked(wx+382,wy+94,98,36)){ pass_len=0; pass_buf[0]=0; pass_err=0; stage=STAGE_LOCK; }
+                  } else if(active_win==9){ // MARKET
+                      blit_pack(9,wx+216,wy+98,64,64);
                   }
               }
 
-              rect(36,320,568,62,0x111827); border(36,320,568,62,0x38BDF8);
+              // MAC-STYLE CENTER DOCK (icons only)
+              rect(44,322,552,58,0x111827); border(44,322,552,58,0x38BDF8);
               int dock_ids[9]={1,2,3,4,5,6,7,8,9};
-              const char* dock_lbl[9]={"FILES","NOTES","CALC","TERM","SET","CLOCK","WIFI","USERS","MKT"};
               for(int i=0;i<9;i++){
-                  int id=dock_ids[i], dx=44+i*62;
-                  int hov=hovered(dx,324,54,54);
-                  blit_pack(id,dx+8,hov?322:328,36,hov?40:34);
-                  text(dx+6,368,dock_lbl[i],0xE2E8F0);
-                  if(active_win==id) rect(dx+10,378,34,2,0x38BDF8);
-                  if(clicked(dx,322,54,58)){ active_win=(active_win==id)?0:id; all_apps_open=0; }
+                  int id=dock_ids[i], dx=54+i*60;
+                  int hov=hovered(dx,326,48,50);
+                  blit_pack(id,dx,hov?322:330,48,hov?52:44);
+                  if(active_win==id) rect(dx+10,376,28,3,0x38BDF8);
+                  if(clicked(dx,322,48,56)){ active_win=(active_win==id)?0:id; all_apps_open=0; }
               }
 
+              // ALL APPS POPUP (icons only)
               if(all_apps_open){
-                  rect(136,184,368,242,0x111827); border(136,184,368,242,0x38BDF8);
+                  rect(144,186,352,238,0x111827); border(144,186,352,238,0x38BDF8);
                   int all_ids[9]={1,2,3,4,5,6,7,8,9};
-                  const char* all_lbl[9]={"FILES","NOTES","CALC","TERM","SET","CLOCK","WIFI","USERS","MKT"};
-                  for(int i=0;i<9;i++){ int bx=156+(i%3)*116, by=198+(i/3)*74; blit_pack(all_ids[i],bx+18,by,44,44); text(bx+20,by+48,all_lbl[i],0xFFFFFF); if(clicked(bx,by,84,64)){ active_win=all_ids[i]; all_apps_open=0; } }
+                  for(int i=0;i<9;i++){ int bx=176+(i%3)*106, by=202+(i/3)*72; blit_pack(all_ids[i],bx,by,64,64); if(clicked(bx,by,64,64)){ active_win=all_ids[i]; all_apps_open=0; } }
               }
 
+              // TOP POWER MENU POPUP (icons only)
               if(power_menu_open){
-                  rect(486,38,146,162,0x111827); border(486,38,146,162,0xEF4444);
+                  rect(504,38,128,162,0x111827); border(504,38,128,162,0xEF4444);
                   int pi[4]={5,1,0,10};
-                  const char* pl[4]={"THEME","REC","BOOT","OFF"};
-                  for(int i=0;i<4;i++){ rect(496,46+i*38,126,32,0x1E293B); blit_pack(pi[i],502,49+i*38,26,26); text(538,59+i*38,pl[i],0xFFFFFF);
-                      if(clicked(496,46+i*38,126,32)){ if(i==0) dark_theme=!dark_theme; else if(i==1){ stage=STAGE_RECOVERY; power_menu_open=0; } else if(i==2){ stage=STAGE_BOOT_MENU; power_menu_open=0; } else __asm__ volatile("cli; hlt"); } }
+                  for(int i=0;i<4;i++){ rect(516,46+i*38,104,32,0x1E293B); blit_pack(pi[i],554,48+i*38,28,28);
+                      if(clicked(516,46+i*38,104,32)){ if(i==0) dark_theme=!dark_theme; else if(i==1){ stage=STAGE_RECOVERY; power_menu_open=0; } else if(i==2){ stage=STAGE_BOOT_MENU; power_menu_open=0; } else __asm__ volatile("cli; hlt"); } }
               }
 
+              // BOTTOM BAR: 4 core apps + ALL button (icons only)
               rect(0,436,640,44,0x090D16);
               int core4[4]={1,2,3,4};
-              const char* core4_lbl[4]={"FILES","NOTES","CALC","TERM"};
-              for(int i=0;i<4;i++){
-                  int bx=14+i*114;
-                  rect(bx,442,106,32,active_win==core4[i]?0x1E3A8A:0x111827);
-                  blit_pack(core4[i],bx+6,445,26,26); text(bx+38,455,core4_lbl[i],0xFFFFFF);
-                  if(clicked(bx,442,106,32)){ active_win=(active_win==core4[i])?0:core4[i]; all_apps_open=0; }
-              }
-              rect(476,442,150,32,0x2563EB); blit_pack(11,484,445,26,26); text(520,455,"ALL APPS",0xFFFFFF);
-              if(clicked(476,442,150,32)){ all_apps_open=!all_apps_open; power_menu_open=0; }
+              for(int i=0;i<4;i++){ int bx=18+i*112; rect(bx,442,96,32,active_win==core4[i]?0x1E3A8A:0x111827); blit_pack(core4[i],bx+34,444,28,28); if(clicked(bx,442,96,32)){ active_win=(active_win==core4[i])?0:core4[i]; all_apps_open=0; } }
+              rect(476,442,146,32,0x2563EB); blit_pack(11,535,444,28,28);
+              if(clicked(476,442,146,32)){ all_apps_open=!all_apps_open; power_menu_open=0; }
 
               draw_cursor();
           }
@@ -680,12 +692,12 @@ jobs:
                   if(mbi->red_mask){ r_pos=mbi->red_pos; r_mask=mbi->red_mask; g_pos=mbi->green_pos; g_mask=mbi->green_mask; b_pos=mbi->blue_pos; b_mask=mbi->blue_mask; }
                   fb_ready=1;
               } else {
-                  fb_phys=(uint8_t*)0xFD000000U;
-                  fb_ready=0;
+                  vga_fallback_msg("DYANO OS: NO FRAMEBUFFER");
+                  while(1){ __asm__ volatile("hlt"); }
               }
               for(int i=0;i<640*480;i++) prevbuf[i]=0x12345678;
               init_fs();
-              term_push("DYANO TERM");
+              term_push("DYANO");
               mouse_init();
               while(1){
                   poll_input();
@@ -695,7 +707,7 @@ jobs:
                   else if(stage==STAGE_LOCK) draw_lock();
                   else if(stage==STAGE_RECOVERY) draw_recovery();
                   else draw_desktop();
-                  present(); delay(6000);
+                  present(); delay(5000);
               }
           }
           EOF
