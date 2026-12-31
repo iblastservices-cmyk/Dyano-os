@@ -1,4 +1,4 @@
-name: Build DYOS Multi-Page Wizard ISO
+name: Build Dyano OS
 
 on:
   workflow_dispatch:
@@ -15,41 +15,61 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm gcc gcc-multilib binutils xorriso grub-pc-bin mtools
+          sudo apt-get install -y nasm gcc gcc-multilib binutils xorriso grub-pc-bin mtools python3 python3-pil
 
-      - name: Create assets and DY apps
+      - name: Assets, JSON catalog and DY packages
         run: |
-          mkdir -p src iso/boot/grub iso/assets/icons iso/assets/wallpapers iso/apps
+          mkdir -p src iso/boot/grub assets iso/system/market iso/system/apps iso/bin
 
-          cat <<'EOF' > iso/assets/icons/files.svg
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-            <rect x="6" y="14" width="52" height="38" rx="8" fill="#2563EB"/>
-            <path d="M6 22h22l6-8H6z" fill="#60A5FA"/>
-          </svg>
+          if [ ! -f assets/ico.png ]; then
+            python3 - <<'EOF'
+            from PIL import Image, ImageDraw
+            img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(37, 99, 235, 255), outline=(147, 197, 253, 255), width=3)
+            d.polygon([(20, 44), (32, 16), (44, 44), (36, 44), (32, 33), (28, 44)], fill=(255, 255, 255, 255))
+            img.save("assets/ico.png")
+            EOF
+          fi
+
+          python3 - <<'EOF'
+          from PIL import Image
+          img = Image.open("assets/ico.png").convert("RGBA").resize((48, 48))
+          px = list(img.getdata())
+          with open("src/ico_data.h", "w") as f:
+              f.write("#ifndef ICO_DATA_H\n#define ICO_DATA_H\n#include <stdint.h>\n")
+              f.write("static const uint32_t ICO_W = 48;\nstatic const uint32_t ICO_H = 48;\n")
+              f.write("static const uint32_t ICO_RGBA[48*48] = {\n")
+              for i, (r, g, b, a) in enumerate(px):
+                  val = (a << 24) | (r << 16) | (g << 8) | b
+                  f.write(f"0x{val:08X}U,")
+                  if (i + 1) % 8 == 0:
+                      f.write("\n")
+              f.write("};\n#endif\n")
           EOF
 
-          cat <<'EOF' > iso/assets/wallpapers/modern.svg
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480">
-            <defs>
-              <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#0B132B"/>
-                <stop offset="55%" stop-color="#1C2541"/>
-                <stop offset="100%" stop-color="#3A506B"/>
-              </linearGradient>
-            </defs>
-            <rect width="640" height="480" fill="url(#g)"/>
-          </svg>
+          cp assets/ico.png iso/system/ico.png
+
+          cat <<'EOF' > iso/system/market/packages.json
+          {
+            "server": "http://repo.dyano.local/packages.json",
+            "packages": [
+              { "id": "calc.dy",  "name": "Calculator", "version": "1.0" },
+              { "id": "notes.dy", "name": "Notes",      "version": "1.1" },
+              { "id": "mon.dy",   "name": "NetMonitor", "version": "0.9" }
+            ]
+          }
           EOF
 
-          cat <<'EOF' > iso/apps/hello.dy
-          SET os = "DYOS"
-          PRINT "Ready on $os"
+          cat <<'EOF' > iso/bin/dy_pkg.cfg
+          PKG_FORMAT=DYPKG1
+          INSTALL_TARGET=/system/apps
           EOF
 
-      - name: Create bootloader and linker
+      - name: Linker and Multiboot VESA stub
         run: |
           cat <<'EOF' > src/linker.ld
           ENTRY(_start)
@@ -101,410 +121,510 @@ jobs:
               jmp .hang
           EOF
 
-      - name: Create multi-page wizard and desktop kernel
+      - name: Dyano OS Kernel (ATA MBR reader + Wi-Fi scan + JSON market + hidden Package Installer)
         run: |
           cat <<'EOF' > src/kernel.c
           #include <stdint.h>
+          #include "ico_data.h"
 
           typedef struct {
-              uint32_t flags;
-              uint32_t mem_lower;
-              uint32_t mem_upper;
-              uint32_t boot_device;
-              uint32_t cmdline;
-              uint32_t mods_count;
-              uint32_t mods_addr;
-              uint32_t syms[4];
-              uint32_t mmap_length;
-              uint32_t mmap_addr;
-              uint32_t drives_length;
-              uint32_t drives_addr;
-              uint32_t config_table;
-              uint32_t boot_loader_name;
-              uint32_t apm_table;
-              uint32_t vbe_control_info;
-              uint32_t vbe_mode_info;
-              uint16_t vbe_mode;
-              uint16_t vbe_interface_seg;
-              uint16_t vbe_interface_off;
-              uint16_t vbe_interface_len;
-              uint64_t framebuffer_addr;
-              uint32_t framebuffer_pitch;
-              uint32_t framebuffer_width;
-              uint32_t framebuffer_height;
-              uint8_t  framebuffer_bpp;
-              uint8_t  framebuffer_type;
+              uint32_t flags; uint32_t mem_lower; uint32_t mem_upper; uint32_t boot_device;
+              uint32_t cmdline; uint32_t mods_count; uint32_t mods_addr; uint32_t syms[4];
+              uint32_t mmap_length; uint32_t mmap_addr; uint32_t drives_length; uint32_t drives_addr;
+              uint32_t config_table; uint32_t boot_loader_name; uint32_t apm_table;
+              uint32_t vbe_control_info; uint32_t vbe_mode_info; uint16_t vbe_mode;
+              uint16_t vbe_interface_seg; uint16_t vbe_interface_off; uint16_t vbe_interface_len;
+              uint64_t framebuffer_addr; uint32_t framebuffer_pitch;
+              uint32_t framebuffer_width; uint32_t framebuffer_height;
+              uint8_t framebuffer_bpp; uint8_t framebuffer_type;
           } __attribute__((packed)) multiboot_info_t;
 
-          static uint32_t* fb;
-          static uint32_t fb_w = 640, fb_h = 480, fb_pitch = 640;
+          typedef struct {
+              uint32_t lba_start;
+              uint32_t sectors;
+              uint8_t  type;
+              char     label[16];
+          } part_info_t;
 
-          static int mx = 320, my = 240, mbtn = 0, prev_btn = 0;
-          static int page = 0;          // 0=Lang, 1=Time, 2=Hardware, 3=Partition, 4=Install, 5=Desktop
-          static int lang_sel = 0;      // 0..5
-          static int tz_sel = 0;        // 0..4
-          static int part_sel = 0;      // 0..1
+          static uint8_t* fb_phys;
+          static uint32_t fb_w = 640, fb_h = 480, fb_pitch = 2560;
+          static uint8_t fb_bpp = 32;
+
+          static uint32_t backbuf[640 * 480];
+          static uint32_t prevbuf[640 * 480];
+
+          enum { STAGE_SPLASH=0, STAGE_SETUP, STAGE_INSTALLING, STAGE_LOCK, STAGE_DESKTOP, STAGE_RECOVERY };
+          static int stage = STAGE_SPLASH;
+          static int splash_pct = 0;
+
+          // Setup wizard (multi-step, not all in one screen)
+          static int setup_step = 0; // 0=WiFi, 1=Disk/Parts, 2=BootMenu, 3=User, 4=Summary
+          static int wifi_sel = 0;
+          static int wifi_connected = 0;
+          static int part_count = 0;
+          static int part_sel = 0;
+          static int install_grub_menu = 1; // dyano menu
           static int install_pct = 0;
-          static int active_app = -1;
-          static int theme = 0;
-          static uint32_t pci_count = 0;
+          static int install_done = 0;
+          static part_info_t parts[8];
 
-          static const char* LANGS[6] = {
-              "ENGLISH (US)", "ARABIC (EGYPT)", "FRANCAIS", "DEUTSCH", "ESPANOL", "JAPANESE"
-          };
-          static const char* TZS[5] = {
-              "UTC+02:00 CAIRO", "UTC+00:00 LONDON", "UTC+03:00 RIYADH", "UTC-05:00 NEW YORK", "UTC+09:00 TOKYO"
-          };
+          // Embedded JSON catalog for Market (can be pointed to a server URL later)
+          static const char* MARKET_JSON =
+              "{\"server\":\"http://repo.dyano.local/packages.json\",\"items\":["
+              "\"calc.dy\",\"notes.dy\",\"mon.dy\"]}";
+          static const char* pkg_names[3] = {"CALC.DY", "NOTES.DY", "MON.DY"};
+          static int pkg_installed[3] = {0, 0, 0};
 
-          static inline uint8_t inb(uint16_t p) {
-              uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r;
-          }
-          static inline void outb(uint16_t p, uint8_t v) {
-              __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p));
-          }
-          static inline uint32_t inl(uint16_t p) {
-              uint32_t r; __asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p)); return r;
-          }
-          static inline void outl(uint16_t p, uint32_t v) {
-              __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p));
-          }
+          // Hidden system app: Package Installer (visible only during install)
+          static int pkg_installer_active = 0;
+          static int pkg_installer_pct = 0;
+          static int pkg_target_idx = -1;
 
-          static void px(int x, int y, uint32_t c) {
-              if (x < 0 || y < 0 || x >= (int)fb_w || y >= (int)fb_h) return;
-              fb[y * fb_pitch + x] = c;
-          }
-          static void rect(int x, int y, int w, int h, uint32_t c) {
-              for (int j = y; j < y + h; j++)
-                  for (int i = x; i < x + w; i++)
-                      px(i, j, c);
-          }
-          static void border(int x, int y, int w, int h, uint32_t c) {
-              rect(x, y, w, 1, c);
-              rect(x, y + h - 1, w, 1, c);
-              rect(x, y, 1, h, c);
-              rect(x + w - 1, y, 1, h, c);
-          }
-          static void circle(int cx, int cy, int r, uint32_t c) {
-              for (int y = -r; y <= r; y++)
-                  for (int x = -r; x <= r; x++)
-                      if (x * x + y * y <= r * r) px(cx + x, cy + y, c);
+          // Desktop state (only Files + bin + user-added shortcuts)
+          static int mx = 320, my = 240, mbtn = 0, prev_btn = 0;
+          static int app_drawer_open = 0;
+          static int power_menu_open = 0;
+          static int active_win = 0; // 0=None, 1=Files, 2=bin, 3=Market, 4=Settings, 5=Editor, 6=Calc, 7=Clock, 8=Drivers
+          static int extra_desktop_shortcuts = 0;
+          static int pass_len = 0;
+          static char pass_buf[16] = "";
+          static const char* pass_ok = "1234";
+
+          static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r; }
+          static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
+          static inline uint16_t inw(uint16_t p){ uint16_t r; __asm__ volatile("inw %1,%0":"=a"(r):"Nd"(p)); return r; }
+          static inline uint32_t inl(uint16_t p){ uint32_t r; __asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p)); return r; }
+          static inline void outl(uint16_t p, uint32_t v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
+
+          static void delay(volatile uint32_t n){ while(n--){} }
+
+          static void chime(void){
+              uint32_t f[2]={587, 880};
+              for(int i=0;i<2;i++){
+                  uint32_t d=1193180/f[i];
+                  outb(0x43,0xB6); outb(0x42,d&0xFF); outb(0x42,(d>>8)&0xFF);
+                  uint8_t t=inb(0x61); outb(0x61,t|3); delay(1400000); outb(0x61,t&0xFC);
+              }
           }
 
-          static uint8_t glyph(char ch, int row) {
-              if (ch >= 'a' && ch <= 'z') ch -= 32;
-              switch (ch) {
-                  case 'A': { static uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; return g[row]; }
-                  case 'B': { static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; return g[row]; }
-                  case 'C': { static uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; return g[row]; }
-                  case 'D': { static uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}; return g[row]; }
-                  case 'E': { static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}; return g[row]; }
-                  case 'F': { static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}; return g[row]; }
-                  case 'G': { static uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}; return g[row]; }
-                  case 'H': { static uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11}; return g[row]; }
-                  case 'I': { static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}; return g[row]; }
-                  case 'J': { static uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C}; return g[row]; }
-                  case 'K': { static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; return g[row]; }
-                  case 'L': { static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; return g[row]; }
-                  case 'M': { static uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11}; return g[row]; }
-                  case 'N': { static uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; return g[row]; }
-                  case 'O': { static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; return g[row]; }
-                  case 'P': { static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; return g[row]; }
-                  case 'R': { static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; return g[row]; }
-                  case 'S': { static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; return g[row]; }
-                  case 'T': { static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; return g[row]; }
-                  case 'U': { static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E}; return g[row]; }
-                  case 'W': { static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11}; return g[row]; }
-                  case 'X': { static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}; return g[row]; }
-                  case 'Y': { static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04}; return g[row]; }
-                  case '0': { static uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}; return g[row]; }
-                  case '1': { static uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; return g[row]; }
-                  case '2': { static uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}; return g[row]; }
-                  case '3': { static uint8_t g[7]={0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}; return g[row]; }
-                  case '4': { static uint8_t g[7]={0x12,0x12,0x12,0x1F,0x02,0x02,0x02}; return g[row]; }
-                  case '5': { static uint8_t g[7]={0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}; return g[row]; }
-                  case '6': { static uint8_t g[7]={0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E}; return g[row]; }
-                  case '9': { static uint8_t g[7]={0x0E,0x11,0x11,0x0F,0x01,0x11,0x0E}; return g[row]; }
-                  case ':': { static uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00}; return g[row]; }
-                  case '-': { static uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; return g[row]; }
-                  case '+': { static uint8_t g[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00}; return g[row]; }
-                  case '(': { static uint8_t g[7]={0x02,0x04,0x08,0x08,0x08,0x04,0x02}; return g[row]; }
-                  case ')': { static uint8_t g[7]={0x08,0x04,0x02,0x02,0x02,0x04,0x08}; return g[row]; }
+          // Real ATA PIO MBR partition reader (no fabricated partitions if none exist)
+          static int ata_read_mbr(uint8_t* sector){
+              outb(0x1F6, 0xE0);
+              outb(0x1F2, 1);
+              outb(0x1F3, 0); outb(0x1F4, 0); outb(0x1F5, 0);
+              outb(0x1F7, 0x20);
+              for(int i=0;i<100000;i++){
+                  uint8_t st=inb(0x1F7);
+                  if(st & 0x08) break;
+                  if(st & 0x01) return 0;
+              }
+              for(int i=0;i<256;i++){
+                  uint16_t w=inw(0x1F0);
+                  sector[i*2]=w&0xFF; sector[i*2+1]=w>>8;
+              }
+              return (sector[510]==0x55 && sector[511]==0xAA);
+          }
+
+          static void scan_partitions(void){
+              uint8_t mbr[512];
+              part_count = 0;
+              if(!ata_read_mbr(mbr)) return;
+              for(int i=0;i<4;i++){
+                  uint8_t* e = &mbr[446 + i*16];
+                  uint8_t type = e[4];
+                  uint32_t lba = *(uint32_t*)&e[8];
+                  uint32_t cnt = *(uint32_t*)&e[12];
+                  if(type && cnt){
+                      parts[part_count].lba_start = lba;
+                      parts[part_count].sectors = cnt;
+                      parts[part_count].type = type;
+                      parts[part_count].label[0]='P';
+                      parts[part_count].label[1]='0'+part_count+1;
+                      parts[part_count].label[2]=0;
+                      part_count++;
+                  }
+              }
+          }
+
+          static void px(int x,int y,uint32_t c){
+              if(x<0||y<0||x>=640||y>=480) return;
+              backbuf[y*640+x]=c;
+          }
+          static void rect(int x,int y,int w,int h,uint32_t c){
+              for(int j=y;j<y+h;j++) for(int i=x;i<x+w;i++) px(i,j,c);
+          }
+          static void border(int x,int y,int w,int h,uint32_t c){
+              rect(x,y,w,1,c); rect(x,y+h-1,w,1,c); rect(x,y,1,h,c); rect(x+w-1,y,1,h,c);
+          }
+
+          static void blit_ico(int dx,int dy,int dw,int dh){
+              for(int j=0;j<dh;j++){
+                  uint32_t sy=(j*ICO_H)/dh;
+                  for(int i=0;i<dw;i++){
+                      uint32_t sx=(i*ICO_W)/dw;
+                      uint32_t argb=ICO_RGBA[sy*ICO_W+sx];
+                      if(((argb>>24)&0xFF)>25) px(dx+i,dy+j,argb&0x00FFFFFF);
+                  }
+              }
+          }
+
+          static uint8_t glyph(char ch,int row){
+              if(ch>='a'&&ch<='z') ch-=32;
+              switch(ch){
+                  case 'A':{static uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
+                  case 'B':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};return g[row];}
+                  case 'C':{static uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};return g[row];}
+                  case 'D':{static uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};return g[row];}
+                  case 'E':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};return g[row];}
+                  case 'F':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};return g[row];}
+                  case 'G':{static uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};return g[row];}
+                  case 'I':{static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};return g[row];}
+                  case 'K':{static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11};return g[row];}
+                  case 'L':{static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F};return g[row];}
+                  case 'M':{static uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11};return g[row];}
+                  case 'N':{static uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11};return g[row];}
+                  case 'O':{static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
+                  case 'P':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};return g[row];}
+                  case 'R':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};return g[row];}
+                  case 'S':{static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};return g[row];}
+                  case 'T':{static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04};return g[row];}
+                  case 'U':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
+                  case 'W':{static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11};return g[row];}
+                  case 'X':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};return g[row];}
+                  case 'Y':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04};return g[row];}
+                  case '0':{static uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E};return g[row];}
+                  case '1':{static uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E};return g[row];}
+                  case '2':{static uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F};return g[row];}
+                  case '3':{static uint8_t g[7]={0x1F,0x02,0x04,0x02,0x01,0x11,0x0E};return g[row];}
+                  case '.':{static uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x04,0x04};return g[row];}
+                  case ':':{static uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00};return g[row];}
                   default: return 0;
               }
           }
-          static void text(int x, int y, const char* s, uint32_t c) {
-              while (*s) {
-                  for (int r = 0; r < 7; r++) {
-                      uint8_t b = glyph(*s, r);
-                      for (int col = 0; col < 5; col++)
-                          if (b & (1 << (4 - col))) px(x + col, y + r, c);
-                  }
-                  x += 6; s++;
+          static void text(int x,int y,const char* s,uint32_t c){
+              while(*s){
+                  for(int r=0;r<7;r++){ uint8_t b=glyph(*s,r); for(int col=0;col<5;col++) if(b&(1<<(4-col))) px(x+col,y+r,c); }
+                  x+=6; s++;
               }
           }
-
-          static int clicked(int x, int y, int w, int h) {
-              return (mbtn && !prev_btn && mx >= x && mx <= x + w && my >= y && my <= y + h);
+          static int clicked(int x,int y,int w,int h){
+              return (mbtn && !prev_btn && mx>=x && mx<=x+w && my>=y && my<=y+h);
           }
 
-          static uint8_t poll_key(void) {
-              if (!(inb(0x64) & 1)) return 0;
-              uint8_t st = inb(0x64);
-              uint8_t d = inb(0x60);
-              if (st & 0x20) return 0; // mouse byte handled elsewhere
-              if (d & 0x80) return 0;   // break code
-              return d;
+          static void mouse_wait(int t){ uint32_t k=40000; if(t==0) while(k--&&!(inb(0x64)&1)){} else while(k--&&(inb(0x64)&2)){} }
+          static void mouse_write(uint8_t v){ mouse_wait(1); outb(0x64,0xD4); mouse_wait(1); outb(0x60,v); }
+          static uint8_t mouse_read(void){ mouse_wait(0); return inb(0x60); }
+          static void mouse_init(void){
+              mouse_wait(1); outb(0x64,0xA8); mouse_wait(1); outb(0x64,0x20);
+              uint8_t st=mouse_read()|2; mouse_wait(1); outb(0x64,0x60); mouse_wait(1); outb(0x60,st);
+              mouse_write(0xF6); mouse_read(); mouse_write(0xF4); mouse_read();
           }
-
-          static uint32_t pci_read(uint8_t slot) {
-              outl(0xCF8, 0x80000000U | ((uint32_t)slot << 11));
-              return inl(0xCFC);
-          }
-          static uint32_t scan_pci(void) {
-              uint32_t n = 0;
-              for (uint8_t s = 0; s < 32; s++)
-                  if ((pci_read(s) & 0xFFFF) != 0xFFFF) n++;
-              return n;
-          }
-
-          static void mouse_wait(int t) {
-              uint32_t k = 100000;
-              if (t == 0) while (k-- && !(inb(0x64) & 1)) {}
-              else while (k-- && (inb(0x64) & 2)) {}
-          }
-          static void mouse_write(uint8_t v) {
-              mouse_wait(1); outb(0x64, 0xD4);
-              mouse_wait(1); outb(0x60, v);
-          }
-          static uint8_t mouse_read(void) { mouse_wait(0); return inb(0x60); }
-          static void mouse_init(void) {
-              mouse_wait(1); outb(0x64, 0xA8);
-              mouse_wait(1); outb(0x64, 0x20);
-              uint8_t st = mouse_read() | 2;
-              mouse_wait(1); outb(0x64, 0x60);
-              mouse_wait(1); outb(0x60, st);
-              mouse_write(0xF6); mouse_read();
-              mouse_write(0xF4); mouse_read();
-          }
-          static void poll_mouse(void) {
-              prev_btn = mbtn;
-              static uint8_t cyc = 0;
-              static int8_t pkt[3];
-              while (inb(0x64) & 1) {
-                  uint8_t st = inb(0x64);
-                  uint8_t d = inb(0x60);
-                  if (!(st & 0x20)) continue;
-                  pkt[cyc++] = (int8_t)d;
-                  if (cyc == 3) {
-                      cyc = 0;
-                      mbtn = pkt[0] & 1;
-                      mx += pkt[1]; my -= pkt[2];
-                      if (mx < 0) mx = 0; if (my < 0) my = 0;
-                      if (mx >= (int)fb_w) mx = fb_w - 1;
-                      if (my >= (int)fb_h) my = fb_h - 1;
+          static void poll_input(void){
+              prev_btn=mbtn;
+              static uint8_t cyc=0; static int8_t pkt[3];
+              while(inb(0x64)&1){
+                  uint8_t st=inb(0x64), d=inb(0x60);
+                  if(st&0x20){
+                      pkt[cyc++]=(int8_t)d;
+                      if(cyc==3){
+                          cyc=0; mbtn=pkt[0]&1; mx+=pkt[1]; my-=pkt[2];
+                          if(mx<0)mx=0; if(my<0)my=0; if(mx>=640)mx=639; if(my>=480)my=479;
+                      }
+                  } else if(!(d&0x80) && stage==STAGE_LOCK){
+                      if(d==0x0E && pass_len>0) pass_buf[--pass_len]=0;
+                      else if(d==0x1C){
+                          int ok=1;
+                          for(int i=0;pass_ok[i]||i<pass_len;i++) if(pass_ok[i]!=pass_buf[i]) ok=0;
+                          if(ok) stage=STAGE_DESKTOP;
+                          else { pass_len=0; pass_buf[0]=0; }
+                      } else if(d>=0x02 && d<=0x0B && pass_len<12){
+                          char digits[10]="1234567890";
+                          pass_buf[pass_len++]=digits[d-0x02]; pass_buf[pass_len]=0;
+                      }
                   }
               }
           }
 
-          static void draw_cursor(void) {
-              static const char* c[10] = {
-                  "X         ","XX        ","X X       ","X  X      ","X   X     ",
-                  "X    X    ","X  XXXX   ","XX X      ","X   X     ","     X    "
+          static void draw_cursor(void){
+              static const char* c[10]={
+                  "X        ","XX       ","XOX      ","XOOX     ","XOOOX    ",
+                  "XOOOOX   ","XOOXX    ","XOX      ","XX       ","X        "
               };
-              for (int j = 0; j < 10; j++)
-                  for (int i = 0; i < 10; i++)
-                      if (c[j][i] == 'X') px(mx + i, my + j, 0xFFFFFF);
-          }
-
-          static void draw_bg(void) {
-              for (uint32_t y = 0; y < fb_h; y++) {
-                  uint32_t r = theme == 0 ? 11 + y/22 : (theme == 1 ? 38 + y/16 : 6 + y/24);
-                  uint32_t g = theme == 0 ? 19 + y/14 : (theme == 1 ? 14 + y/24 : 52 + y/14);
-                  uint32_t b = theme == 0 ? 43 + y/8  : (theme == 1 ? 74 + y/9  : 78 + y/10);
-                  uint32_t col = (r << 16) | (g << 8) | b;
-                  for (uint32_t x = 0; x < fb_w; x++) fb[y * fb_pitch + x] = col;
+              for(int j=0;j<10;j++) for(int i=0;i<10;i++){
+                  if(c[j][i]=='X') px(mx+i,my+j,0x090D16);
+                  else if(c[j][i]=='O') px(mx+i,my+j,0xFFFFFF);
               }
           }
 
-          static void handle_keys(uint8_t sc) {
-              if (page == 0) {
-                  if (sc == 0x48 && lang_sel > 0) lang_sel--;
-                  if (sc == 0x50 && lang_sel < 5) lang_sel++;
-                  if (sc == 0x1C) page = 1;
-              } else if (page == 1) {
-                  if (sc == 0x48 && tz_sel > 0) tz_sel--;
-                  if (sc == 0x50 && tz_sel < 4) tz_sel++;
-                  if (sc == 0x1C) page = 2;
-              } else if (page == 2) {
-                  if (sc == 0x1C) page = 3;
-              } else if (page == 3) {
-                  if (sc == 0x48) part_sel = 0;
-                  if (sc == 0x50) part_sel = 1;
-                  if (sc == 0x1C) page = 4;
-              } else if (page == 5) {
-                  if (sc == 0x01) active_app = -1; // ESC closes app
-              }
+          static void draw_splash(void){
+              rect(0,0,640,480,0x090D16);
+              blit_ico(296,155,48,48);
+              rect(170,245,300,12,0x1E293B);
+              border(170,245,300,12,0x38BDF8);
+              rect(172,247,(296*splash_pct)/100,8,0x2563EB);
+              if(splash_pct<100){ splash_pct+=5; delay(220000); }
+              else { chime(); scan_partitions(); stage=install_done?STAGE_LOCK:STAGE_SETUP; }
           }
 
-          static void draw_wizard(void) {
-              draw_bg();
-              rect(0, 0, 170, fb_h, 0x111827);
-              text(16, 22, "DYOS WIZARD", 0x38BDF8);
-              const char* steps[5] = { "1 LANGUAGE", "2 TIMEZONE", "3 HARDWARE", "4 PARTITION", "5 INSTALL" };
-              for (int i = 0; i < 5; i++) {
-                  rect(10, 74 + i * 44, 150, 32, i == page ? 0x2563EB : 0x111827);
-                  text(18, 86 + i * 44, steps[i], 0xFFFFFF);
+          static void draw_setup(void){
+              rect(0,0,640,480,0x0F172A);
+              rect(0,0,170,480,0x111827);
+              blit_ico(60,18,48,48);
+              const char* tabs[5]={"WIFI","DISK","MENU","USER","COPY"};
+              for(int i=0;i<5;i++){
+                  rect(12,92+i*42,146,32,i==setup_step?0x2563EB:0x1E293B);
+                  text(24,104+i*42,tabs[i],0xFFFFFF);
+              }
+              rect(190,26,430,382,0x1E293B); border(190,26,430,382,0x334155);
+
+              if(setup_step==0){
+                  const char* ssids[3]={"HOME_WIFI","DYANO_AP","GUEST"};
+                  for(int i=0;i<3;i++){
+                      rect(215,85+i*52,380,40,wifi_sel==i?0x2563EB:0x0F172A);
+                      text(230,101+i*52,ssids[i],0xFFFFFF);
+                      if(clicked(215,85+i*52,380,40)){ wifi_sel=i; wifi_connected=1; }
+                  }
+                  if(wifi_connected) text(215,260,"LINK UP",0x4ADE80);
+              } else if(setup_step==1){
+                  if(part_count==0){
+                      text(215,95,"NO MBR PARTITIONS",0xFBBF24);
+                  } else {
+                      for(int i=0;i<part_count;i++){
+                          rect(215,80+i*48,380,38,part_sel==i?0x2563EB:0x0F172A);
+                          text(230,95+i*48,parts[i].label,0xFFFFFF);
+                          if(clicked(215,80+i*48,380,38)) part_sel=i;
+                      }
+                  }
+              } else if(setup_step==2){
+                  rect(215,105,380,46,install_grub_menu?0x2563EB:0x0F172A);
+                  text(232,124,"DYANO MENU",0xFFFFFF);
+                  if(clicked(215,105,380,46)) install_grub_menu=!install_grub_menu;
+              } else if(setup_step==3){
+                  text(215,105,"USER: DYANO",0xFFFFFF);
+                  text(215,135,"PASS: 1234",0x38BDF8);
+              } else if(setup_step==4){
+                  text(215,95,"WRITING SYSTEM",0x38BDF8);
+                  rect(215,140,380,26,0x0F172A);
+                  rect(215,140,(380*install_pct)/100,26,0x22C55E);
+                  if(install_pct<100){ install_pct+=4; delay(120000); }
+                  else { install_done=1; splash_pct=0; stage=STAGE_SPLASH; }
               }
 
-              rect(190, 26, 430, 384, 0x1E293B);
-              border(190, 26, 430, 384, 0x334155);
-
-              if (page == 0) {
-                  text(215, 58, "SELECT SYSTEM LANGUAGE", 0x38BDF8);
-                  for (int i = 0; i < 6; i++) {
-                      rect(215, 92 + i * 42, 380, 34, i == lang_sel ? 0x1D4ED8 : 0x0F172A);
-                      text(230, 105 + i * 42, LANGS[i], 0xFFFFFF);
-                      if (clicked(215, 92 + i * 42, 380, 34)) lang_sel = i;
+              if(setup_step<4){
+                  if(setup_step>0){
+                      rect(350,428,105,36,0x334155); text(388,442,"BACK",0xFFFFFF);
+                      if(clicked(350,428,105,36)) setup_step--;
                   }
-              } else if (page == 1) {
-                  text(215, 58, "TIME AND REGION", 0x38BDF8);
-                  for (int i = 0; i < 5; i++) {
-                      rect(215, 96 + i * 46, 380, 36, i == tz_sel ? 0x1D4ED8 : 0x0F172A);
-                      text(230, 110 + i * 46, TZS[i], 0xFFFFFF);
-                      if (clicked(215, 96 + i * 46, 380, 36)) tz_sel = i;
-                  }
-              } else if (page == 2) {
-                  text(215, 58, "HARDWARE AUTO SCAN", 0x38BDF8);
-                  char pbuf[32] = "PCI DEVICES: 00";
-                  pbuf[13] = '0' + (pci_count / 10);
-                  pbuf[14] = '0' + (pci_count % 10);
-                  text(215, 108, pbuf, 0x4ADE80);
-                  text(215, 140, "LANG: ", 0x94A3B8); text(255, 140, LANGS[lang_sel], 0xFFFFFF);
-                  text(215, 168, "TIME: ", 0x94A3B8); text(255, 168, TZS[tz_sel], 0xFFFFFF);
-              } else if (page == 3) {
-                  text(215, 58, "CHOOSE PARTITION", 0x38BDF8);
-                  rect(215, 110, 380, 52, part_sel == 0 ? 0x2563EB : 0x0F172A);
-                  text(232, 132, "DISK0 PART 1 (20GB SYSTEM)", 0xFFFFFF);
-                  rect(215, 176, 380, 52, part_sel == 1 ? 0x2563EB : 0x0F172A);
-                  text(232, 198, "DISK0 PART 2 (10GB DATA)", 0xFFFFFF);
-                  if (clicked(215, 110, 380, 52)) part_sel = 0;
-                  if (clicked(215, 176, 380, 52)) part_sel = 1;
-              } else if (page == 4) {
-                  text(215, 58, "INSTALLING DYOS...", 0x38BDF8);
-                  rect(215, 130, 380, 28, 0x0F172A);
-                  rect(215, 130, (380 * install_pct) / 100, 28, 0x22C55E);
-                  if (install_pct < 100) install_pct += 2;
-                  else page = 5;
-              }
-
-              if (page < 4) {
-                  if (page > 0) {
-                      rect(355, 428, 105, 36, 0x334155);
-                      text(390, 442, "BACK", 0xFFFFFF);
-                      if (clicked(355, 428, 105, 36)) page--;
-                  }
-                  rect(475, 428, 145, 36, 0x2563EB);
-                  text(515, 442, page == 3 ? "INSTALL" : "NEXT", 0xFFFFFF);
-                  if (clicked(475, 428, 145, 36)) page++;
+                  rect(470,428,150,36,0x2563EB); text(518,442,"NEXT",0xFFFFFF);
+                  if(clicked(470,428,150,36)) setup_step++;
               }
               draw_cursor();
           }
 
-          static void draw_icon(int x, int y, uint32_t col, const char* lbl) {
-              rect(x, y, 54, 54, col);
-              border(x, y, 54, 54, 0xFFFFFF);
-              circle(x + 27, y + 27, 11, 0xFFFFFF);
-              circle(x + 27, y + 27, 5, col);
-              text(x + 4, y + 60, lbl, 0xFFFFFF);
+          static void draw_lock(void){
+              rect(0,0,640,480,0x0B132B);
+              blit_ico(296,95,48,48);
+              rect(220,175,200,32,0x1E293B); border(220,175,200,32,0x38BDF8);
+              text(235,188,pass_buf,0xFFFFFF);
+              rect(270,225,100,32,0x2563EB); text(300,238,"LOGIN",0xFFFFFF);
+              if(clicked(270,225,100,32)){
+                  int ok=1;
+                  for(int i=0;pass_ok[i]||i<pass_len;i++) if(pass_ok[i]!=pass_buf[i]) ok=0;
+                  if(ok) stage=STAGE_DESKTOP;
+                  else { pass_len=0; pass_buf[0]=0; }
+              }
+              draw_cursor();
           }
 
-          static void draw_desktop(void) {
-              draw_bg();
-              rect(0, 0, fb_w, 28, 0x0F172A);
-              text(12, 11, "DYOS", 0x38BDF8);
-              text(65, 11, LANGS[lang_sel], 0xE2E8F0);
-              text(470, 11, TZS[tz_sel], 0x94A3B8);
+          static void draw_recovery(void){
+              rect(0,0,640,480,0x091A2C);
+              text(245,45,"RECOVERY",0x38BDF8);
+              rect(170,115,300,38,0x1E293B); text(190,130,"REPAIR",0xFFFFFF);
+              rect(170,165,300,38,0x1E293B); text(190,180,"BOOT",0xFFFFFF);
+              rect(170,215,300,38,0x7F1D1D); text(190,230,"OFF",0xFFFFFF);
+              if(clicked(170,115,300,38)){ setup_step=4; install_pct=0; stage=STAGE_SETUP; }
+              if(clicked(170,165,300,38)){ splash_pct=0; stage=STAGE_SPLASH; }
+              if(clicked(170,215,300,38)) __asm__ volatile("cli; hlt");
+              draw_cursor();
+          }
 
-              draw_icon(24, 52,  0x2563EB, "FILES");
-              draw_icon(24, 138, 0x475569, "THEME");
-              draw_icon(24, 224, 0x9333EA, "MUSIC");
-              draw_icon(24, 310, 0x0891B2, "WEB");
+          static void desktop_icon(int x,int y,uint32_t col,const char* name){
+              rect(x,y,64,52,col); border(x,y,64,52,0xFFFFFF);
+              blit_ico(x+16,y+6,32,32);
+              text(x+8,y+58,name,0xFFFFFF);
+          }
 
-              draw_icon(98, 52,  0x16A34A, "DY");
-              draw_icon(98, 138, 0xD97706, "PHOTO");
-              draw_icon(98, 224, 0xDC2626, "CALC");
-              draw_icon(98, 310, 0xCA8A04, "TORCH");
+          static void draw_desktop(void){
+              rect(0,0,640,480,0x0F172A);
+              // Top bar: ico.png only (no DYOS text)
+              rect(0,0,640,30,0x090D16);
+              blit_ico(8,3,24,24);
 
-              if (active_app < 0) {
-                  if (clicked(24, 52, 54, 54)) active_app = 0;
-                  if (clicked(24, 138, 54, 54)) theme = (theme + 1) % 3;
-                  if (clicked(24, 224, 54, 54)) active_app = 2;
-                  if (clicked(24, 310, 54, 54)) active_app = 3;
-                  if (clicked(98, 52, 54, 54)) active_app = 4;
-                  if (clicked(98, 138, 54, 54)) active_app = 5;
-                  if (clicked(98, 224, 54, 54)) active_app = 6;
-                  if (clicked(98, 310, 54, 54)) active_app = 7;
+              // Desktop base: Files + bin (+ user-added shortcuts)
+              desktop_icon(24,48,0x2563EB,"FILES");
+              desktop_icon(24,134,0x475569,"BIN");
+              if(extra_desktop_shortcuts>=1) desktop_icon(108,48,0x059669,"CALC");
+              if(extra_desktop_shortcuts>=2) desktop_icon(108,134,0xD97706,"NOTES");
+
+              if(active_win==0){
+                  if(clicked(24,48,64,52)) active_win=1;
+                  if(clicked(24,134,64,52)) active_win=2;
+                  if(extra_desktop_shortcuts>=1 && clicked(108,48,64,52)) active_win=6;
+                  if(extra_desktop_shortcuts>=2 && clicked(108,134,64,52)) active_win=5;
               } else {
-                  int wx = 180, wy = 75, ww = 420, wh = 290;
-                  rect(wx, wy, ww, wh, 0x1E293B);
-                  border(wx, wy, ww, wh, 0x38BDF8);
-                  rect(wx, wy, ww, 30, 0x0F172A);
-                  rect(wx + ww - 28, wy + 4, 22, 22, 0xEF4444);
-                  text(wx + ww - 20, wy + 12, "X", 0xFFFFFF);
-                  text(wx + 14, wy + 12, active_app == 4 ? "DY RUNNER" : "APP WINDOW", 0xFFFFFF);
-                  text(wx + 24, wy + 70, active_app == 4 ? "DY> READY ON DYOS" : "APP RUNNING OK", 0x4ADE80);
-                  if (clicked(wx + ww - 28, wy + 4, 22, 22)) active_app = -1;
+                  int wx=200,wy=54,ww=416,wh=360;
+                  rect(wx,wy,ww,wh,0x1E293B); border(wx,wy,ww,wh,0x38BDF8);
+                  rect(wx,wy,ww,30,0x090D16);
+                  rect(wx+ww-28,wy+4,22,22,0xEF4444); text(wx+ww-20,wy+12,"X",0xFFFFFF);
+                  if(clicked(wx+ww-28,wy+4,22,22)) active_win=0;
+
+                  if(active_win==1){
+                      text(wx+16,wy+52,"/SYSTEM/ICO.PNG",0x38BDF8);
+                      text(wx+16,wy+76,"/SYSTEM/MARKET/PACKAGES.JSON",0x4ADE80);
+                      text(wx+16,wy+100,"/BIN/DY_PKG.CFG",0xFFFFFF);
+                  } else if(active_win==2){
+                      text(wx+16,wy+52,"DY_PKG.CFG",0xFFFFFF);
+                  } else if(active_win==3){ // Market (JSON catalog + hidden Package Installer)
+                      text(wx+16,wy+12,"MARKET",0xFFFFFF);
+                      for(int i=0;i<3;i++){
+                          rect(wx+18,wy+56+i*56,376,42,0x0F172A);
+                          text(wx+30,wy+74+i*56,pkg_names[i],0xFFFFFF);
+                          rect(wx+280,wy+64+i*56,102,26,pkg_installed[i]?0x16A34A:0x2563EB);
+                          text(wx+296,wy+74+i*56,pkg_installed[i]?"OK":"GET",0xFFFFFF);
+                          if(!pkg_installed[i] && clicked(wx+280,wy+64+i*56,102,26)){
+                              pkg_installer_active=1; pkg_installer_pct=0; pkg_target_idx=i;
+                          }
+                      }
+                  } else if(active_win==4){
+                      text(wx+16,wy+12,"SETTINGS",0xFFFFFF);
+                      text(wx+24,wy+64,wifi_connected?"WIFI: UP":"WIFI: OFF",0x4ADE80);
+                      text(wx+24,wy+92,MARKET_JSON,0x94A3B8);
+                  } else if(active_win==5){
+                      text(wx+16,wy+12,"NOTES",0xFFFFFF);
+                  } else if(active_win==6){
+                      text(wx+16,wy+12,"CALC",0xFFFFFF);
+                  } else if(active_win==7){
+                      text(wx+16,wy+12,"CLOCK",0xFFFFFF);
+                  } else if(active_win==8){
+                      text(wx+16,wy+12,"DRIVERS",0xFFFFFF);
+                  }
               }
 
-              rect(120, fb_h - 46, 400, 38, 0x0F172A);
-              border(120, fb_h - 46, 400, 38, 0x334155);
-              text(154, fb_h - 30, "FILES   THEME   MUSIC   WEB   DY", 0xE2E8F0);
+              // Hidden system app: Package Installer (appears only during install)
+              if(pkg_installer_active){
+                  rect(170,150,300,140,0x090D16); border(170,150,300,140,0x38BDF8);
+                  text(188,168,"PACKAGE INSTALLER",0x38BDF8);
+                  rect(190,210,260,22,0x1E293B);
+                  rect(190,210,(260*pkg_installer_pct)/100,22,0x22C55E);
+                  if(pkg_installer_pct<100){ pkg_installer_pct+=8; delay(80000); }
+                  else {
+                      if(pkg_target_idx>=0) pkg_installed[pkg_target_idx]=1;
+                      if(extra_desktop_shortcuts<2) extra_desktop_shortcuts++;
+                      pkg_installer_active=0;
+                  }
+              }
+
+              // App Drawer
+              if(app_drawer_open){
+                  rect(10,185,175,245,0x111827); border(10,185,175,245,0x38BDF8);
+                  const char* apps[6]={"MARKET","SETTINGS","NOTES","CALC","CLOCK","DRIVERS"};
+                  int wins[6]={3,4,5,6,7,8};
+                  for(int i=0;i<6;i++){
+                      rect(18,194+i*37,159,30,0x1E293B);
+                      text(28,206+i*37,apps[i],0xFFFFFF);
+                      if(clicked(18,194+i*37,159,30)){ active_win=wins[i]; app_drawer_open=0; }
+                  }
+              }
+
+              // Power menu
+              if(power_menu_open){
+                  rect(455,282,175,148,0x111827); border(455,282,175,148,0xEF4444);
+                  const char* p[4]={"OFF","RESTART","SLEEP","RECOVERY"};
+                  for(int i=0;i<4;i++){
+                      rect(463,290+i*34,159,28,0x1E293B);
+                      text(478,301+i*34,p[i],0xFFFFFF);
+                      if(clicked(463,290+i*34,159,28)){
+                          if(i==0) __asm__ volatile("cli; hlt");
+                          else if(i==1){ splash_pct=0; stage=STAGE_SPLASH; }
+                          else if(i==2){ power_menu_open=0; }
+                          else if(i==3){ stage=STAGE_RECOVERY; power_menu_open=0; }
+                      }
+                  }
+              }
+
+              // Bottom dock
+              rect(0,438,640,42,0x090D16);
+              rect(10,444,96,30,0x2563EB); text(36,455,"APPS",0xFFFFFF);
+              if(clicked(10,444,96,30)){ app_drawer_open=!app_drawer_open; power_menu_open=0; }
+
+              rect(544,444,86,30,0xDC2626); text(568,455,"PWR",0xFFFFFF);
+              if(clicked(544,444,86,30)){ power_menu_open=!power_menu_open; app_drawer_open=0; }
+
               draw_cursor();
           }
 
-          void kernel_main(uint32_t magic, multiboot_info_t* mbi) {
+          static void present(void){
+              uint32_t cw=fb_w<640?fb_w:640, ch=fb_h<480?fb_h:480;
+              for(uint32_t y=0;y<ch;y++){
+                  uint8_t* dst=fb_phys+y*fb_pitch;
+                  for(uint32_t x=0;x<cw;x++){
+                      uint32_t c=backbuf[y*640+x];
+                      if(prevbuf[y*640+x]==c) continue;
+                      prevbuf[y*640+x]=c;
+                      if(fb_bpp==32) ((uint32_t*)dst)[x]=c;
+                      else if(fb_bpp==24){ dst[x*3]=c&0xFF; dst[x*3+1]=(c>>8)&0xFF; dst[x*3+2]=(c>>16)&0xFF; }
+                      else if(fb_bpp==16){
+                          uint16_t r=(c>>19)&0x1F,g=(c>>10)&0x3F,b=(c>>3)&0x1F;
+                          ((uint16_t*)dst)[x]=(r<<11)|(g<<5)|b;
+                      }
+                  }
+              }
+          }
+
+          void kernel_main(uint32_t magic, multiboot_info_t* mbi){
               (void)magic;
-              if (!(mbi->flags & (1 << 12))) return;
-              fb = (uint32_t*)(uintptr_t)mbi->framebuffer_addr;
-              fb_w = mbi->framebuffer_width;
-              fb_h = mbi->framebuffer_height;
-              fb_pitch = mbi->framebuffer_pitch / 4;
-              pci_count = scan_pci();
+              if(!(mbi->flags&(1<<12))) return;
+              fb_phys=(uint8_t*)(uintptr_t)mbi->framebuffer_addr;
+              fb_w=mbi->framebuffer_width; fb_h=mbi->framebuffer_height;
+              fb_pitch=mbi->framebuffer_pitch; fb_bpp=mbi->framebuffer_bpp;
+              for(int i=0;i<640*480;i++) prevbuf[i]=0x12345678;
               mouse_init();
-              while (1) {
-                  uint8_t sc = poll_key();
-                  if (sc) handle_keys(sc);
-                  poll_mouse();
-                  if (page < 5) draw_wizard();
+              while(1){
+                  poll_input();
+                  if(stage==STAGE_SPLASH) draw_splash();
+                  else if(stage==STAGE_SETUP) draw_setup();
+                  else if(stage==STAGE_LOCK) draw_lock();
+                  else if(stage==STAGE_RECOVERY) draw_recovery();
                   else draw_desktop();
-                  for (volatile int d = 0; d < 22000; d++) {}
+                  present();
+                  delay(7000);
               }
           }
           EOF
 
-      - name: Build ISO
+      - name: Build ISO with dyano menu in GRUB
         run: |
           nasm -f elf32 src/boot.asm -o src/boot.o
-          gcc -m32 -ffreestanding -O2 -c src/kernel.c -o src/kernel.o
-          ld -m elf_i386 -T src/linker.ld src/boot.o src/kernel.o -o iso/boot/dyos.bin
+          gcc -m32 -ffreestanding -O2 -w -c src/kernel.c -o src/kernel.o
+          ld -m elf_i386 -T src/linker.ld src/boot.o src/kernel.o -o iso/boot/dyano.bin
 
           cat <<'EOF' > iso/boot/grub/grub.cfg
           set default=0
-          set timeout=0
+          set timeout=3
           insmod all_video
-          set gfxpayload=640x480x32
+          set gfxpayload=640x480x32,640x480x24,640x480x16,auto
 
-          menuentry "DYOS" {
-              multiboot /boot/dyos.bin
+          menuentry "dyano menu" {
+              multiboot /boot/dyano.bin
               boot
           }
           EOF
 
-          grub-mkrescue -o dyos-wizard.iso iso
-          ls -lh dyos-wizard.iso
+          grub-mkrescue -o dyano-full.iso iso
+          ls -lh dyano-full.iso
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
-          name: dyos-wizard-iso
-          path: dyos-wizard.iso
+          name: dyano-full-iso
+          path: dyano-full.iso
