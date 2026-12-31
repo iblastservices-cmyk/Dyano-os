@@ -1,4 +1,4 @@
-name: Build Dyano OS
+name: Build Dyano OS 
 
 on:
   workflow_dispatch:
@@ -20,22 +20,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm gcc gcc-multilib binutils xorriso grub-pc-bin mtools python3 python3-pil
 
-      - name: Assets, JSON catalog and DY packages
+      - name: Assets and configs
         run: |
           mkdir -p src iso/boot/grub assets iso/system/market iso/system/apps iso/bin
 
           if [ ! -f assets/ico.png ]; then
-            python3 - <<'EOF'
-            from PIL import Image, ImageDraw
-            img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
-            d = ImageDraw.Draw(img)
-            d.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(37, 99, 235, 255), outline=(147, 197, 253, 255), width=3)
-            d.polygon([(20, 44), (32, 16), (44, 44), (36, 44), (32, 33), (28, 44)], fill=(255, 255, 255, 255))
-            img.save("assets/ico.png")
-            EOF
+          cat <<'PYEOF' > /tmp/make_ico.py
+          from PIL import Image, ImageDraw
+          img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
+          d = ImageDraw.Draw(img)
+          d.rounded_rectangle([6, 6, 58, 58], radius=14, fill=(37, 99, 235, 255), outline=(147, 197, 253, 255), width=3)
+          d.polygon([(20, 44), (32, 16), (44, 44), (36, 44), (32, 33), (28, 44)], fill=(255, 255, 255, 255))
+          img.save("assets/ico.png")
+          PYEOF
+          python3 /tmp/make_ico.py
           fi
 
-          python3 - <<'EOF'
+          cat <<'PYEOF' > /tmp/ico_to_h.py
           from PIL import Image
           img = Image.open("assets/ico.png").convert("RGBA").resize((48, 48))
           px = list(img.getdata())
@@ -49,24 +50,15 @@ jobs:
                   if (i + 1) % 8 == 0:
                       f.write("\n")
               f.write("};\n#endif\n")
-          EOF
+          PYEOF
+          python3 /tmp/ico_to_h.py
 
           cp assets/ico.png iso/system/ico.png
-
-          cat <<'EOF' > iso/system/market/packages.json
-          {
-            "server": "http://repo.dyano.local/packages.json",
-            "packages": [
-              { "id": "calc.dy",  "name": "Calculator", "version": "1.0" },
-              { "id": "notes.dy", "name": "Notes",      "version": "1.1" },
-              { "id": "mon.dy",   "name": "NetMonitor", "version": "0.9" }
-            ]
-          }
-          EOF
 
           cat <<'EOF' > iso/bin/dy_pkg.cfg
           PKG_FORMAT=DYPKG1
           INSTALL_TARGET=/system/apps
+          MARKET_STATUS=SOON
           EOF
 
       - name: Linker and Multiboot VESA stub
@@ -121,7 +113,7 @@ jobs:
               jmp .hang
           EOF
 
-      - name: Dyano OS Kernel (ATA MBR reader + Wi-Fi scan + JSON market + hidden Package Installer)
+      - name: Dyano OS Kernel
         run: |
           cat <<'EOF' > src/kernel.c
           #include <stdint.h>
@@ -153,39 +145,24 @@ jobs:
           static uint32_t backbuf[640 * 480];
           static uint32_t prevbuf[640 * 480];
 
-          enum { STAGE_SPLASH=0, STAGE_SETUP, STAGE_INSTALLING, STAGE_LOCK, STAGE_DESKTOP, STAGE_RECOVERY };
+          enum { STAGE_SPLASH=0, STAGE_SETUP, STAGE_LOCK, STAGE_DESKTOP, STAGE_RECOVERY };
           static int stage = STAGE_SPLASH;
           static int splash_pct = 0;
 
-          // Setup wizard (multi-step, not all in one screen)
-          static int setup_step = 0; // 0=WiFi, 1=Disk/Parts, 2=BootMenu, 3=User, 4=Summary
+          static int setup_step = 0;
           static int wifi_sel = 0;
           static int wifi_connected = 0;
           static int part_count = 0;
           static int part_sel = 0;
-          static int install_grub_menu = 1; // dyano menu
+          static int install_grub_menu = 1;
           static int install_pct = 0;
           static int install_done = 0;
           static part_info_t parts[8];
 
-          // Embedded JSON catalog for Market (can be pointed to a server URL later)
-          static const char* MARKET_JSON =
-              "{\"server\":\"http://repo.dyano.local/packages.json\",\"items\":["
-              "\"calc.dy\",\"notes.dy\",\"mon.dy\"]}";
-          static const char* pkg_names[3] = {"CALC.DY", "NOTES.DY", "MON.DY"};
-          static int pkg_installed[3] = {0, 0, 0};
-
-          // Hidden system app: Package Installer (visible only during install)
-          static int pkg_installer_active = 0;
-          static int pkg_installer_pct = 0;
-          static int pkg_target_idx = -1;
-
-          // Desktop state (only Files + bin + user-added shortcuts)
           static int mx = 320, my = 240, mbtn = 0, prev_btn = 0;
           static int app_drawer_open = 0;
           static int power_menu_open = 0;
-          static int active_win = 0; // 0=None, 1=Files, 2=bin, 3=Market, 4=Settings, 5=Editor, 6=Calc, 7=Clock, 8=Drivers
-          static int extra_desktop_shortcuts = 0;
+          static int active_win = 0;
           static int pass_len = 0;
           static char pass_buf[16] = "";
           static const char* pass_ok = "1234";
@@ -193,8 +170,6 @@ jobs:
           static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r; }
           static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
           static inline uint16_t inw(uint16_t p){ uint16_t r; __asm__ volatile("inw %1,%0":"=a"(r):"Nd"(p)); return r; }
-          static inline uint32_t inl(uint16_t p){ uint32_t r; __asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p)); return r; }
-          static inline void outl(uint16_t p, uint32_t v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
 
           static void delay(volatile uint32_t n){ while(n--){} }
 
@@ -207,7 +182,6 @@ jobs:
               }
           }
 
-          // Real ATA PIO MBR partition reader (no fabricated partitions if none exist)
           static int ata_read_mbr(uint8_t* sector){
               outb(0x1F6, 0xE0);
               outb(0x1F2, 1);
@@ -278,6 +252,7 @@ jobs:
                   case 'E':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};return g[row];}
                   case 'F':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};return g[row];}
                   case 'G':{static uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};return g[row];}
+                  case 'H':{static uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
                   case 'I':{static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};return g[row];}
                   case 'K':{static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11};return g[row];}
                   case 'L':{static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F};return g[row];}
@@ -289,6 +264,7 @@ jobs:
                   case 'S':{static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};return g[row];}
                   case 'T':{static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04};return g[row];}
                   case 'U':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
+                  case 'V':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04};return g[row];}
                   case 'W':{static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11};return g[row];}
                   case 'X':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};return g[row];}
                   case 'Y':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04};return g[row];}
@@ -298,6 +274,7 @@ jobs:
                   case '3':{static uint8_t g[7]={0x1F,0x02,0x04,0x02,0x01,0x11,0x0E};return g[row];}
                   case '.':{static uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x04,0x04};return g[row];}
                   case ':':{static uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00};return g[row];}
+                  case '/':{static uint8_t g[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10};return g[row];}
                   default: return 0;
               }
           }
@@ -369,13 +346,15 @@ jobs:
           static void draw_setup(void){
               rect(0,0,640,480,0x0F172A);
               rect(0,0,170,480,0x111827);
-              blit_ico(60,18,48,48);
+              blit_ico(56,16,56,56);
+              border(56,16,56,56,0x38BDF8);
               const char* tabs[5]={"WIFI","DISK","MENU","USER","COPY"};
               for(int i=0;i<5;i++){
                   rect(12,92+i*42,146,32,i==setup_step?0x2563EB:0x1E293B);
                   text(24,104+i*42,tabs[i],0xFFFFFF);
               }
               rect(190,26,430,382,0x1E293B); border(190,26,430,382,0x334155);
+              blit_ico(566,34,40,40);
 
               if(setup_step==0){
                   const char* ssids[3]={"HOME_WIFI","DYANO_AP","GUEST"};
@@ -403,7 +382,7 @@ jobs:
                   text(215,105,"USER: DYANO",0xFFFFFF);
                   text(215,135,"PASS: 1234",0x38BDF8);
               } else if(setup_step==4){
-                  text(215,95,"WRITING SYSTEM",0x38BDF8);
+                  text(215,95,"INSTALLING SYSTEM",0x38BDF8);
                   rect(215,140,380,26,0x0F172A);
                   rect(215,140,(380*install_pct)/100,26,0x22C55E);
                   if(install_pct<100){ install_pct+=4; delay(120000); }
@@ -438,13 +417,14 @@ jobs:
 
           static void draw_recovery(void){
               rect(0,0,640,480,0x091A2C);
-              text(245,45,"RECOVERY",0x38BDF8);
-              rect(170,115,300,38,0x1E293B); text(190,130,"REPAIR",0xFFFFFF);
-              rect(170,165,300,38,0x1E293B); text(190,180,"BOOT",0xFFFFFF);
-              rect(170,215,300,38,0x7F1D1D); text(190,230,"OFF",0xFFFFFF);
-              if(clicked(170,115,300,38)){ setup_step=4; install_pct=0; stage=STAGE_SETUP; }
-              if(clicked(170,165,300,38)){ splash_pct=0; stage=STAGE_SPLASH; }
-              if(clicked(170,215,300,38)) __asm__ volatile("cli; hlt");
+              blit_ico(296,24,48,48);
+              text(245,84,"RECOVERY",0x38BDF8);
+              rect(170,125,300,38,0x1E293B); text(190,140,"REPAIR",0xFFFFFF);
+              rect(170,175,300,38,0x1E293B); text(190,190,"BOOT",0xFFFFFF);
+              rect(170,225,300,38,0x7F1D1D); text(190,240,"OFF",0xFFFFFF);
+              if(clicked(170,125,300,38)){ setup_step=4; install_pct=0; stage=STAGE_SETUP; }
+              if(clicked(170,175,300,38)){ splash_pct=0; stage=STAGE_SPLASH; }
+              if(clicked(170,225,300,38)) __asm__ volatile("cli; hlt");
               draw_cursor();
           }
 
@@ -456,21 +436,15 @@ jobs:
 
           static void draw_desktop(void){
               rect(0,0,640,480,0x0F172A);
-              // Top bar: ico.png only (no DYOS text)
               rect(0,0,640,30,0x090D16);
               blit_ico(8,3,24,24);
 
-              // Desktop base: Files + bin (+ user-added shortcuts)
               desktop_icon(24,48,0x2563EB,"FILES");
               desktop_icon(24,134,0x475569,"BIN");
-              if(extra_desktop_shortcuts>=1) desktop_icon(108,48,0x059669,"CALC");
-              if(extra_desktop_shortcuts>=2) desktop_icon(108,134,0xD97706,"NOTES");
 
               if(active_win==0){
                   if(clicked(24,48,64,52)) active_win=1;
                   if(clicked(24,134,64,52)) active_win=2;
-                  if(extra_desktop_shortcuts>=1 && clicked(108,48,64,52)) active_win=6;
-                  if(extra_desktop_shortcuts>=2 && clicked(108,134,64,52)) active_win=5;
               } else {
                   int wx=200,wy=54,ww=416,wh=360;
                   rect(wx,wy,ww,wh,0x1E293B); border(wx,wy,ww,wh,0x38BDF8);
@@ -480,25 +454,19 @@ jobs:
 
                   if(active_win==1){
                       text(wx+16,wy+52,"/SYSTEM/ICO.PNG",0x38BDF8);
-                      text(wx+16,wy+76,"/SYSTEM/MARKET/PACKAGES.JSON",0x4ADE80);
-                      text(wx+16,wy+100,"/BIN/DY_PKG.CFG",0xFFFFFF);
+                      text(wx+16,wy+76,"/BIN/DY_PKG.CFG",0xFFFFFF);
                   } else if(active_win==2){
                       text(wx+16,wy+52,"DY_PKG.CFG",0xFFFFFF);
-                  } else if(active_win==3){ // Market (JSON catalog + hidden Package Installer)
+                  } else if(active_win==3){
                       text(wx+16,wy+12,"MARKET",0xFFFFFF);
-                      for(int i=0;i<3;i++){
-                          rect(wx+18,wy+56+i*56,376,42,0x0F172A);
-                          text(wx+30,wy+74+i*56,pkg_names[i],0xFFFFFF);
-                          rect(wx+280,wy+64+i*56,102,26,pkg_installed[i]?0x16A34A:0x2563EB);
-                          text(wx+296,wy+74+i*56,pkg_installed[i]?"OK":"GET",0xFFFFFF);
-                          if(!pkg_installed[i] && clicked(wx+280,wy+64+i*56,102,26)){
-                              pkg_installer_active=1; pkg_installer_pct=0; pkg_target_idx=i;
-                          }
-                      }
+                      rect(wx+24,wy+68,366,150,0x0F172A);
+                      border(wx+24,wy+68,366,150,0x334155);
+                      text(wx+44,wy+115,"COMING SOON",0x38BDF8);
+                      text(wx+44,wy+145,"NO SERVER YET",0x94A3B8);
                   } else if(active_win==4){
                       text(wx+16,wy+12,"SETTINGS",0xFFFFFF);
                       text(wx+24,wy+64,wifi_connected?"WIFI: UP":"WIFI: OFF",0x4ADE80);
-                      text(wx+24,wy+92,MARKET_JSON,0x94A3B8);
+                      text(wx+24,wy+92,"MARKET: SOON",0xFBBF24);
                   } else if(active_win==5){
                       text(wx+16,wy+12,"NOTES",0xFFFFFF);
                   } else if(active_win==6){
@@ -510,21 +478,6 @@ jobs:
                   }
               }
 
-              // Hidden system app: Package Installer (appears only during install)
-              if(pkg_installer_active){
-                  rect(170,150,300,140,0x090D16); border(170,150,300,140,0x38BDF8);
-                  text(188,168,"PACKAGE INSTALLER",0x38BDF8);
-                  rect(190,210,260,22,0x1E293B);
-                  rect(190,210,(260*pkg_installer_pct)/100,22,0x22C55E);
-                  if(pkg_installer_pct<100){ pkg_installer_pct+=8; delay(80000); }
-                  else {
-                      if(pkg_target_idx>=0) pkg_installed[pkg_target_idx]=1;
-                      if(extra_desktop_shortcuts<2) extra_desktop_shortcuts++;
-                      pkg_installer_active=0;
-                  }
-              }
-
-              // App Drawer
               if(app_drawer_open){
                   rect(10,185,175,245,0x111827); border(10,185,175,245,0x38BDF8);
                   const char* apps[6]={"MARKET","SETTINGS","NOTES","CALC","CLOCK","DRIVERS"};
@@ -536,7 +489,6 @@ jobs:
                   }
               }
 
-              // Power menu
               if(power_menu_open){
                   rect(455,282,175,148,0x111827); border(455,282,175,148,0xEF4444);
                   const char* p[4]={"OFF","RESTART","SLEEP","RECOVERY"};
@@ -552,7 +504,6 @@ jobs:
                   }
               }
 
-              // Bottom dock
               rect(0,438,640,42,0x090D16);
               rect(10,444,96,30,0x2563EB); text(36,455,"APPS",0xFFFFFF);
               if(clicked(10,444,96,30)){ app_drawer_open=!app_drawer_open; power_menu_open=0; }
@@ -602,7 +553,7 @@ jobs:
           }
           EOF
 
-      - name: Build ISO with dyano menu in GRUB
+      - name: Build ISO
         run: |
           nasm -f elf32 src/boot.asm -o src/boot.o
           gcc -m32 -ffreestanding -O2 -w -c src/kernel.c -o src/kernel.o
@@ -620,11 +571,11 @@ jobs:
           }
           EOF
 
-          grub-mkrescue -o dyano-full.iso iso
-          ls -lh dyano-full.iso
+          grub-mkrescue -o dyano-os.iso iso
+          ls -lh dyano-os.iso
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
-          name: dyano-full-iso
-          path: dyano-full.iso
+          name: dyano-os-iso
+          path: dyano-os.iso
