@@ -86,8 +86,6 @@ jobs:
           python3 /tmp/icons_to_h.py
 
           cp assets/logo.png iso/system/ico.png 2>/dev/null || true
-          echo "WELCOME TO DYANO STORAGE" > iso/storage/home/notes.txt
-
           cat <<'EOF' > iso/bin/dy_pkg.cfg
           PKG_FORMAT=DYPKG1
           INSTALL_TARGET=/system/apps
@@ -188,23 +186,27 @@ jobs:
           static uint8_t  fb_bpp = 32;
           static uint8_t  r_pos = 16, r_mask = 8, g_pos = 8, g_mask = 8, b_pos = 0, b_mask = 8;
           static int fb_ready = 0;
+          static int vga_mode13_fallback = 0;
 
           static uint32_t backbuf[640 * 480];
           static uint32_t prevbuf[640 * 480];
 
           enum {
-              STAGE_SPLASH = 0,
-              STAGE_BOOT_MENU,
+              STAGE_BOOT_MENU = 0,
+              STAGE_SPLASH,
               STAGE_SETUP,
               STAGE_LOCK,
               STAGE_DESKTOP,
               STAGE_RECOVERY
           };
-          static int stage = STAGE_SPLASH;
+          static int stage = STAGE_BOOT_MENU;
+          static int boot_sel = 0; // 0 = OS, 1 = SETUP, 2 = REC
           static int splash_pct = 0;
+          static int setup_done = 0;
+          static int setup_tab = 0; // 0=USER, 1=PASS, 2=WIFI, 3=DIR, 4=CFG, 5=INSTALL
+          static int setup_input_focus = 0; // 0=user, 1=pass
           static int install_pct = 0;
-          static int install_done = 0;
-          static int setup_step = 0;
+          static int installing = 0;
 
           static fs_node_t fs[32];
           static int fs_count = 0;
@@ -225,12 +227,12 @@ jobs:
           static int note_len = 0;
 
           static user_acc_t users[4] = {
-              {"U0", "1234"},
+              {"", ""},
               {"U1", "2026"},
               {"U2", "0000"},
               {"U3", "4444"}
           };
-          static int active_user = 0, user_count = 3;
+          static int active_user = 0, user_count = 1;
           static int wifi_sel = 0, wifi_connected = 1;
           static int sound_on = 1, dark_theme = 1;
 
@@ -260,10 +262,24 @@ jobs:
           static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
           static void delay(volatile uint32_t n){ while(n--){} }
 
-          static void vga_fallback_msg(const char* msg){
-              volatile uint16_t* vga = (volatile uint16_t*)0xB8000;
-              for(int i=0;i<80*25;i++) vga[i] = (0x1F << 8) | ' ';
-              for(int i=0;msg[i] && i<78;i++) vga[80*12 + i] = (0x1F << 8) | (uint8_t)msg[i];
+          static void system_reboot(void){
+              // Reset state & try PS/2 CPU reset
+              stage = STAGE_BOOT_MENU;
+              splash_pct = 0;
+              installing = 0;
+              install_pct = 0;
+              active_win = 0;
+              all_apps_open = 0;
+              power_menu_open = 0;
+              pass_len = 0; pass_buf[0] = 0; pass_err = 0;
+              for(int i=0;i<640*480;i++) prevbuf[i] = 0x12345678;
+
+              for(int k=0;k<4000;k++){ if(!(inb(0x64)&2)) break; }
+              outb(0x64, 0xFE);
+              delay(50000);
+              // Triple fault fallback
+              struct { uint16_t len; uint32_t base; } __attribute__((packed)) null_idt = {0, 0};
+              __asm__ volatile("lidt %0; int $3" : : "m"(null_idt));
           }
 
           static void tone(uint32_t hz, uint32_t dur){
@@ -272,9 +288,9 @@ jobs:
               outb(0x43, 0xB6); outb(0x42, d & 0xFF); outb(0x42, (d >> 8) & 0xFF);
               uint8_t t = inb(0x61); outb(0x61, t | 3); delay(dur); outb(0x61, t & 0xFC);
           }
-          static void sound_click(void){ tone(1046, 65000); }
-          static void sound_ok(void){ tone(880, 130000); }
-          static void sound_err(void){ tone(220, 300000); }
+          static void sound_click(void){ tone(1046, 60000); }
+          static void sound_ok(void){ tone(880, 120000); }
+          static void sound_err(void){ tone(220, 260000); }
 
           static void str_copy(char* dst, const char* src){ int i=0; while(src[i]){ dst[i]=src[i]; i++; } dst[i]=0; }
           static int str_eq(const char* a, const char* b){ int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==0&&b[i]==0; }
@@ -388,18 +404,31 @@ jobs:
                   case '=':{static uint8_t g[7]={0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};return g[row];}
                   case '>':{static uint8_t g[7]={0x00,0x08,0x04,0x02,0x04,0x08,0x00};return g[row];}
                   case 'A':{static uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
+                  case 'B':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};return g[row];}
                   case 'C':{static uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};return g[row];}
                   case 'D':{static uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};return g[row];}
                   case 'E':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};return g[row];}
+                  case 'F':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};return g[row];}
+                  case 'G':{static uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};return g[row];}
                   case 'H':{static uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
+                  case 'I':{static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};return g[row];}
+                  case 'J':{static uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C};return g[row];}
                   case 'K':{static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11};return g[row];}
                   case 'L':{static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F};return g[row];}
+                  case 'M':{static uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11};return g[row];}
                   case 'N':{static uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11};return g[row];}
                   case 'O':{static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
+                  case 'P':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};return g[row];}
+                  case 'Q':{static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x15,0x12,0x0D};return g[row];}
                   case 'R':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};return g[row];}
                   case 'S':{static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};return g[row];}
                   case 'T':{static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04};return g[row];}
                   case 'U':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
+                  case 'V':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04};return g[row];}
+                  case 'W':{static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11};return g[row];}
+                  case 'X':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};return g[row];}
+                  case 'Y':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04};return g[row];}
+                  case 'Z':{static uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};return g[row];}
                   default: return 0;
               }
           }
@@ -436,7 +465,11 @@ jobs:
 
           static void submit_lock_pass(void){
               pass_buf[pass_len]=0;
-              if(str_eq(pass_buf, users[active_user].pass)){
+              const char* expected = users[active_user].pass;
+              if(expected[0] == 0){ // if user set empty pass
+                  pass_err=0; pass_len=0; pass_buf[0]=0; sound_ok(); stage=STAGE_DESKTOP; return;
+              }
+              if(str_eq(pass_buf, expected)){
                   pass_err=0; pass_len=0; pass_buf[0]=0; sound_ok(); stage=STAGE_DESKTOP;
               } else {
                   pass_err=1; pass_len=0; pass_buf[0]=0; sound_err();
@@ -451,7 +484,13 @@ jobs:
                   uint8_t st=inb(0x64), d=inb(0x60);
                   if(st&0x20){ pkt[cyc++]=(int8_t)d; if(cyc==3){ cyc=0; mbtn=pkt[0]&1; mx+=pkt[1]; my-=pkt[2]; if(mx<0)mx=0; if(my<0)my=0; if(mx>=640)mx=639; if(my>=480)my=479; } }
                   else if(!(d&0x80)){
-                      if(stage==STAGE_LOCK){
+                      if(stage==STAGE_SETUP){
+                          char* target = (setup_input_focus==0) ? users[0].name : users[0].pass;
+                          int len = 0; while(target[len]) len++;
+                          if(d==0x0E && len>0){ target[len-1]=0; }
+                          else if(d==0x1C){ setup_tab = (setup_tab<5)? setup_tab+1 : 5; }
+                          else { char ch=sc_char(d); if(ch && len<14){ target[len]=ch; target[len+1]=0; } }
+                      } else if(stage==STAGE_LOCK){
                           if(d==0x0E && pass_len>0){ pass_buf[--pass_len]=0; pass_err=0; }
                           else if(d==0x1C) submit_lock_pass();
                           else { char ch=sc_char(d); if(ch && pass_len<15){ pass_buf[pass_len++]=ch; pass_buf[pass_len]=0; pass_err=0; } }
@@ -476,46 +515,84 @@ jobs:
               for(int j=0;j<10;j++) for(int i=0;i<10;i++){ if(c[j][i]=='X') px(mx+i,my+j,0x090D16); else if(c[j][i]=='O') px(mx+i,my+j,0xFFFFFF); }
           }
 
+          static void draw_boot_menu(void){
+              rect(0,0,640,480,0x090D16); blit_pack(0,288,44,64,64);
+              rect(180,130,280,58,boot_sel==0?0x2563EB:0x1E293B); blit_pack(5,304,143,32,32);
+              rect(180,202,280,58,boot_sel==1?0x2563EB:0x1E293B); blit_pack(1,304,215,32,32);
+              rect(180,274,280,58,0x7F1D1D); blit_pack(10,304,287,32,32);
+              if(clicked(180,130,280,58)){ boot_sel=0; splash_pct=0; stage=STAGE_SPLASH; }
+              if(clicked(180,202,280,58)){ boot_sel=1; setup_tab=0; stage=STAGE_SETUP; }
+              if(clicked(180,274,280,58)) system_reboot();
+              draw_cursor();
+          }
+
           static void draw_splash(void){
               rect(0,0,640,480,0x090D16); blit_pack(0,288,148,64,64);
               rect(170,244,300,14,0x1E293B); border(170,244,300,14,0x38BDF8);
               rect(172,246,(296*splash_pct)/100,10,0x2563EB);
               if(splash_pct<100){ splash_pct+=8; delay(50000); }
-              else { sound_ok(); init_fs(); stage = install_done ? STAGE_BOOT_MENU : STAGE_SETUP; }
-          }
-
-          static void draw_boot_menu(void){
-              rect(0,0,640,480,0x090D16); blit_pack(0,288,44,64,64);
-              rect(180,130,280,58,0x2563EB); blit_pack(5,304,143,32,32);
-              rect(180,202,280,58,0x1E293B); blit_pack(1,304,215,32,32);
-              rect(180,274,280,58,0x7F1D1D); blit_pack(10,304,287,32,32);
-              if(clicked(180,130,280,58)){ pass_len=0; pass_buf[0]=0; pass_err=0; stage=STAGE_LOCK; }
-              if(clicked(180,202,280,58)) stage=STAGE_SETUP;
-              if(clicked(180,274,280,58)) __asm__ volatile("cli; hlt");
-              draw_cursor();
+              else {
+                  sound_ok(); init_fs();
+                  if(!setup_done) stage = STAGE_SETUP;
+                  else stage = STAGE_LOCK;
+              }
           }
 
           static void draw_setup(void){
               rect(0,0,640,480,0x0F172A); rect(0,0,116,480,0x111827);
               blit_pack(0,42,14,32,32);
-              int icons[5]={7,1,8,5,2};
-              for(int i=0;i<5;i++){ rect(18,76+i*62,80,48,setup_step==i?0x2563EB:0x1E293B); blit_pack(icons[i],42,84+i*62,32,32); if(clicked(18,76+i*62,80,48)) setup_step=i; }
-              rect(136,28,484,384,0x1E293B); border(136,28,484,384,0x38BDF8);
-              if(setup_step==4){
-                  rect(180,180,396,28,0x0F172A); rect(180,180,(396*install_pct)/100,28,0x22C55E);
-                  if(install_pct<100){ install_pct+=8; delay(45000); } else { install_done=1; splash_pct=0; sound_ok(); stage=STAGE_BOOT_MENU; }
-              } else {
-                  int grid[4]={7,1,8,5}; blit_pack(grid[setup_step],346,176,64,64);
+              int icons[6]={8,5,7,1,6,2};
+              for(int i=0;i<6;i++){
+                  rect(18,64+i*64,80,50,setup_tab==i?0x2563EB:0x1E293B);
+                  blit_pack(icons[i],42,73+i*64,32,32);
+                  if(clicked(18,64+i*64,80,50)) setup_tab=i;
               }
+              rect(136,28,484,384,0x1E293B); border(136,28,484,384,0x38BDF8);
+
+              if(setup_tab==0){ // USER INPUT
+                  blit_pack(8,346,74,64,64);
+                  rect(196,174,364,48,0x0F172A); border(196,174,364,48,0x38BDF8);
+                  text(214,195,users[0].name,0xFFFFFF);
+                  if(clicked(196,174,364,48)) setup_input_focus=0;
+              } else if(setup_tab==1){ // REAL PASSWORD INPUT
+                  blit_pack(5,346,74,64,64);
+                  rect(196,174,364,48,0x0F172A); border(196,174,364,48,0x4ADE80);
+                  text(214,195,users[0].pass,0xFFFFFF);
+                  if(clicked(196,174,364,48)) setup_input_focus=1;
+              } else if(setup_tab==2){ // WIFI CHOICE
+                  for(int i=0;i<4;i++){ rect(184,72+i*62,388,48,wifi_sel==i?0x2563EB:0x0F172A); blit_pack(7,362,80+i*62,32,32); if(clicked(184,72+i*62,388,48)){ wifi_sel=i; wifi_connected=1; } }
+              } else if(setup_tab==3){ // STORAGE DIR CHOICE
+                  for(int i=0;i<6;i++){ rect(184,54+i*52,388,42,save_dir_sel==i?0x2563EB:0x0F172A); blit_pack(1,362,59+i*52,32,32); if(clicked(184,54+i*52,388,42)) save_dir_sel=i; }
+              } else if(setup_tab==4){ // THEME & SOUND TOGGLES
+                  rect(210,126,150,96,dark_theme?0x2563EB:0x0F172A); blit_pack(6,269,158,32,32);
+                  rect(396,126,150,96,sound_on?0x16A34A:0x0F172A); blit_pack(7,455,158,32,32);
+                  if(clicked(210,126,150,96)) dark_theme=!dark_theme;
+                  if(clicked(396,126,150,96)) sound_on=!sound_on;
+              } else { // INSTALL + AUTO REBOOT
+                  rect(180,180,396,28,0x0F172A); rect(180,180,(396*install_pct)/100,28,0x22C55E);
+                  if(!installing) installing=1;
+                  if(install_pct<100){ install_pct+=10; delay(45000); }
+                  else {
+                      setup_done=1;
+                      str_copy(cwd, save_dirs[save_dir_sel]);
+                      init_fs();
+                      sound_ok();
+                      system_reboot();
+                  }
+              }
+
               rect(490,426,130,38,0x2563EB); blit_pack(11,539,429,32,32);
-              if(clicked(490,426,130,38) && setup_step<4) setup_step++;
+              if(clicked(490,426,130,38)){
+                  if(setup_tab<5) setup_tab++;
+                  else installing=1;
+              }
               draw_cursor();
           }
 
           static void draw_lock(void){
               rect(0,0,640,480,0x0B132B);
               for(int i=0;i<user_count;i++){
-                  int ux=212+i*76;
+                  int ux=288+i*76;
                   rect(ux,46,64,64,active_user==i?0x2563EB:0x1E293B);
                   blit_pack(8,ux+16,62,32,32);
                   if(clicked(ux,46,64,64)){ active_user=i; pass_len=0; pass_buf[0]=0; pass_err=0; }
@@ -541,7 +618,6 @@ jobs:
               read_rtc();
               rect(0,0,640,480,dark_theme?0x0F172A:0x1E3A8A);
 
-              // TOP BAR (icons + clock + wifi + power)
               rect(0,0,640,34,0x090D16);
               blit_pack(0,6,3,28,28);
               int top_ids[4]={1,2,3,4};
@@ -553,7 +629,6 @@ jobs:
               rect(576,3,56,28,0x7F1D1D); blit_pack(10,590,3,28,28);
               if(clicked(576,3,56,28)){ power_menu_open=!power_menu_open; all_apps_open=0; }
 
-              // WINDOW
               if(active_win>0){
                   int wx=72, wy=42, ww=496, wh=266;
                   rect(wx,wy,ww,wh,0x1E293B); border(wx,wy,ww,wh,0x38BDF8);
@@ -561,7 +636,7 @@ jobs:
                   rect(wx+ww-32,wy+4,26,24,0xDC2626); blit_pack(10,wx+ww-29,wy+6,20,20);
                   if(clicked(wx+ww-32,wy+4,26,24)) active_win=0;
 
-                  if(active_win==1){ // FILES
+                  if(active_win==1){
                       rect(wx+12,wy+38,44,28,0x2563EB); blit_pack(1,wx+20,wy+38,28,28);
                       rect(wx+64,wy+38,44,28,0x334155); blit_pack(5,wx+72,wy+38,28,28);
                       rect(wx+116,wy+38,44,28,0x16A34A); blit_pack(11,wx+124,wy+38,28,28);
@@ -581,7 +656,7 @@ jobs:
                               y+=22;
                           }
                       }
-                  } else if(active_win==2){ // NOTES
+                  } else if(active_win==2){
                       for(int i=0;i<6;i++){ int bx=wx+12+i*78; rect(bx,wy+38,72,28,save_dir_sel==i?0x2563EB:0x0F172A); blit_pack(i==5?5:1,bx+22,wy+38,28,28); if(clicked(bx,wy+38,72,28)) save_dir_sel=i; }
                       rect(wx+12,wy+74,472,126,0x0F172A); border(wx+12,wy+74,472,126,0x334155);
                       text(wx+22,wy+92,note_buf,0xFFFFFF);
@@ -589,7 +664,7 @@ jobs:
                       rect(wx+118,wy+210,64,38,0xDC2626); blit_pack(10,wx+134,wy+213,32,32);
                       if(clicked(wx+12,wy+210,96,38)){ char p[56]; int o=0; const char* d=save_dirs[save_dir_sel]; const char* s="/notes.txt"; for(int i=0;d[i];i++) p[o++]=d[i]; for(int i=0;s[i];i++) p[o++]=s[i]; p[o]=0; fs_add(p,note_buf,0); sound_ok(); }
                       if(clicked(wx+118,wy+210,64,38)){ note_len=0; note_buf[0]=0; }
-                  } else if(active_win==3){ // CALC
+                  } else if(active_win==3){
                       rect(wx+14,wy+38,468,36,0x090D16); border(wx+14,wy+38,468,36,0x38BDF8); text(wx+28,wy+52,calc_disp,0x4ADE80);
                       const char* rows[4][4]={{"7","8","9","/"},{"4","5","6","*"},{"1","2","3","-"},{"C","0","=","+"}};
                       for(int r=0;r<4;r++) for(int c=0;c<4;c++){
@@ -598,24 +673,24 @@ jobs:
                           rect(bx,by,90,36,bg); text(bx+42,by+15,lbl,0xFFFFFF); if(clicked(bx,by,90,36)) calc_press(lbl[0]);
                       }
                       rect(wx+410,wy+82,72,162,0x334155); text(wx+436,wy+160,"+/-",0xFFFFFF); if(clicked(wx+410,wy+82,72,162)) calc_press('N');
-                  } else if(active_win==4){ // TERM
+                  } else if(active_win==4){
                       rect(wx+12,wy+38,472,172,0x020617); border(wx+12,wy+38,472,172,0x334155);
                       for(int i=0;i<term_line_count;i++) text(wx+20,wy+48+i*24,term_lines[i],0xE2E8F0);
                       rect(wx+12,wy+218,472,34,0x090D16); border(wx+12,wy+218,472,34,0x38BDF8);
                       text(wx+20,wy+232,">",0x4ADE80); text(wx+32,wy+232,term_cmd,0xFFFFFF);
-                  } else if(active_win==5){ // SETTINGS
+                  } else if(active_win==5){
                       int st[6]={1,3,7,8,6,9};
                       for(int i=0;i<6;i++){ int bx=wx+12+i*79; rect(bx,wy+38,72,34,settings_tab==i?0x2563EB:0x0F172A); blit_pack(st[i],bx+22,wy+41,28,28); if(clicked(bx,wy+38,72,34)) settings_tab=i; }
                       int aw[8]={1,2,3,4,6,7,8,9};
                       for(int i=0;i<8;i++){ int bx=wx+32+(i%4)*116, by=wy+88+(i/4)*82; blit_pack(aw[i],bx,by,64,64); if(clicked(bx,by,64,64)) active_win=aw[i]; }
-                  } else if(active_win==6){ // CLOCK
+                  } else if(active_win==6){
                       circle(wx+140,wy+152,66,0x2563EB); circle(wx+140,wy+152,60,0x0F172A);
                       rect(wx+138,wy+98,4,54,0xFFFFFF); rect(wx+140,wy+150,44,4,0x38BDF8);
                       char ts[10]="00:00:00"; ts[0]='0'+(rtc_h/10); ts[1]='0'+(rtc_h%10); ts[3]='0'+(rtc_m/10); ts[4]='0'+(rtc_m%10); ts[6]='0'+(rtc_s/10); ts[7]='0'+(rtc_s%10);
                       text(wx+250,wy+146,ts,0x4ADE80);
-                  } else if(active_win==7){ // WIFI
+                  } else if(active_win==7){
                       for(int i=0;i<4;i++){ rect(wx+16,wy+46+i*48,464,40,wifi_sel==i?0x2563EB:0x0F172A); blit_pack(7,wx+24,wy+52,28,28); if(clicked(wx+16,wy+46+i*48,464,40)){ wifi_sel=i; wifi_connected=1; sound_ok(); } }
-                  } else if(active_win==8){ // USERS + SET REAL PASSWORD
+                  } else if(active_win==8){
                       for(int i=0;i<user_count;i++){ rect(wx+16,wy+46+i*44,240,36,active_user==i?0x16A34A:0x0F172A); blit_pack(8,wx+24,wy+50,28,28); if(clicked(wx+16,wy+46+i*44,240,36)) active_user=i; }
                       rect(wx+272,wy+46,208,38,0x0F172A); border(wx+272,wy+46,208,38,new_pass_mode?0x4ADE80:0x38BDF8);
                       text(wx+284,wy+61,new_pass_mode?new_pass_buf:users[active_user].pass,0xFFFFFF);
@@ -623,12 +698,11 @@ jobs:
                       rect(wx+382,wy+94,98,36,0x334155); blit_pack(8,wx+415,wy+98,28,28);
                       if(clicked(wx+272,wy+94,98,36)){ new_pass_mode=1; new_pass_len=0; new_pass_buf[0]=0; }
                       if(clicked(wx+382,wy+94,98,36)){ pass_len=0; pass_buf[0]=0; pass_err=0; stage=STAGE_LOCK; }
-                  } else if(active_win==9){ // MARKET
+                  } else if(active_win==9){
                       blit_pack(9,wx+216,wy+98,64,64);
                   }
               }
 
-              // MAC-STYLE CENTER DOCK (icons only)
               rect(44,322,552,58,0x111827); border(44,322,552,58,0x38BDF8);
               int dock_ids[9]={1,2,3,4,5,6,7,8,9};
               for(int i=0;i<9;i++){
@@ -639,22 +713,19 @@ jobs:
                   if(clicked(dx,322,48,56)){ active_win=(active_win==id)?0:id; all_apps_open=0; }
               }
 
-              // ALL APPS POPUP (icons only)
               if(all_apps_open){
                   rect(144,186,352,238,0x111827); border(144,186,352,238,0x38BDF8);
                   int all_ids[9]={1,2,3,4,5,6,7,8,9};
                   for(int i=0;i<9;i++){ int bx=176+(i%3)*106, by=202+(i/3)*72; blit_pack(all_ids[i],bx,by,64,64); if(clicked(bx,by,64,64)){ active_win=all_ids[i]; all_apps_open=0; } }
               }
 
-              // TOP POWER MENU POPUP (icons only)
               if(power_menu_open){
                   rect(504,38,128,162,0x111827); border(504,38,128,162,0xEF4444);
                   int pi[4]={5,1,0,10};
                   for(int i=0;i<4;i++){ rect(516,46+i*38,104,32,0x1E293B); blit_pack(pi[i],554,48+i*38,28,28);
-                      if(clicked(516,46+i*38,104,32)){ if(i==0) dark_theme=!dark_theme; else if(i==1){ stage=STAGE_RECOVERY; power_menu_open=0; } else if(i==2){ stage=STAGE_BOOT_MENU; power_menu_open=0; } else __asm__ volatile("cli; hlt"); } }
+                      if(clicked(516,46+i*38,104,32)){ if(i==0) dark_theme=!dark_theme; else if(i==1){ stage=STAGE_RECOVERY; power_menu_open=0; } else if(i==2) system_reboot(); else __asm__ volatile("cli; hlt"); } }
               }
 
-              // BOTTOM BAR: 4 core apps + ALL button (icons only)
               rect(0,436,640,44,0x090D16);
               int core4[4]={1,2,3,4};
               for(int i=0;i<4;i++){ int bx=18+i*112; rect(bx,442,96,32,active_win==core4[i]?0x1E3A8A:0x111827); blit_pack(core4[i],bx+34,444,28,28); if(clicked(bx,442,96,32)){ active_win=(active_win==core4[i])?0:core4[i]; all_apps_open=0; } }
@@ -670,7 +741,28 @@ jobs:
               return ((((uint32_t)r*(rm+1))>>8)<<r_pos) | ((((uint32_t)g*(gm+1))>>8)<<g_pos) | ((((uint32_t)b*(bm+1))>>8)<<b_pos);
           }
 
+          static uint8_t rgb_to_vga13(uint32_t c){
+              uint8_t r=(c>>16)&0xFF, g=(c>>8)&0xFF, b=c&0xFF;
+              if(r>200 && g>200 && b>200) return 15;
+              if(b>150 && r<90) return 1;
+              if(g>160 && r<100) return 2;
+              if(r>180 && g<90) return 4;
+              if(r>180 && g>150) return 14;
+              if(r<40 && g<40 && b<40) return 0;
+              return 9;
+          }
+
           static void present(void){
+              if(vga_mode13_fallback){
+                  volatile uint8_t* vga = (volatile uint8_t*)0xA0000;
+                  for(int y=0;y<200;y++){
+                      for(int x=0;x<320;x++){
+                          uint32_t c = backbuf[(y*2)*640 + (x*2)];
+                          vga[y*320 + x] = rgb_to_vga13(c);
+                      }
+                  }
+                  return;
+              }
               if(!fb_ready || !fb_phys) return;
               uint32_t cw=fb_w<640?fb_w:640, ch=fb_h<480?fb_h:480;
               for(uint32_t y=0;y<ch;y++){ uint8_t* dst=fb_phys+y*fb_pitch;
@@ -692,8 +784,7 @@ jobs:
                   if(mbi->red_mask){ r_pos=mbi->red_pos; r_mask=mbi->red_mask; g_pos=mbi->green_pos; g_mask=mbi->green_mask; b_pos=mbi->blue_pos; b_mask=mbi->blue_mask; }
                   fb_ready=1;
               } else {
-                  vga_fallback_msg("DYANO OS: NO FRAMEBUFFER");
-                  while(1){ __asm__ volatile("hlt"); }
+                  vga_mode13_fallback = 1;
               }
               for(int i=0;i<640*480;i++) prevbuf[i]=0x12345678;
               init_fs();
@@ -701,8 +792,8 @@ jobs:
               mouse_init();
               while(1){
                   poll_input();
-                  if(stage==STAGE_SPLASH) draw_splash();
-                  else if(stage==STAGE_BOOT_MENU) draw_boot_menu();
+                  if(stage==STAGE_BOOT_MENU) draw_boot_menu();
+                  else if(stage==STAGE_SPLASH) draw_splash();
                   else if(stage==STAGE_SETUP) draw_setup();
                   else if(stage==STAGE_LOCK) draw_lock();
                   else if(stage==STAGE_RECOVERY) draw_recovery();
@@ -720,13 +811,19 @@ jobs:
 
           cat <<'EOF' > iso/boot/grub/grub.cfg
           set default=0
-          set timeout=0
+          set timeout=2
           insmod all_video
           insmod vbe
           insmod vga
           set gfxpayload=640x480x32,auto
 
           menuentry "Dyano OS" {
+              multiboot /boot/dyano.bin
+              boot
+          }
+
+          menuentry "Dyano OS (Safe Fallback)" {
+              set gfxpayload=keep
               multiboot /boot/dyano.bin
               boot
           }
