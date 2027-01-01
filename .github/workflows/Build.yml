@@ -1,4 +1,4 @@
-name: Build Dyano OS ISO
+name: Build Dyano OS Full ISO (Recovery + Term)
 
 on:
   workflow_dispatch:
@@ -15,120 +15,73 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install tools
+      - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm gcc gcc-multilib binutils xorriso grub-pc-bin mtools python3 python3-pil curl librsvg2-bin
 
-      - name: Download clean app icons and build header
+      - name: Prepare filesystem tree and icons
         run: |
-          mkdir -p src iso/boot/grub assets iso/system/market iso/system/apps iso/bin iso/storage/home
+          mkdir -p src iso/boot/grub assets iso/system/app iso/data/apps iso/storage/home
 
-          # Download clean vector icons from Lucide with distinct colors per app
           declare -A ICON_SLUGS=(
-            [logo]="hexagon"
-            [files]="folder"
-            [notes]="file-text"
-            [calc]="calculator"
-            [term]="square-terminal"
-            [settings]="settings"
-            [clock]="clock"
-            [wifi]="wifi"
-            [users]="user-round"
-            [market]="store"
-            [power]="power"
-            [all]="layout-grid"
+            [logo]="hexagon" [files]="folder" [notes]="file-text" [calc]="calculator"
+            [term]="square-terminal" [settings]="settings" [all]="layout-grid"
+            [power]="power" [users]="user-round" [wifi]="wifi"
           )
-
           declare -A ICON_FG=(
-            [logo]="#FFFFFF"
-            [files]="#FACC15"
-            [notes]="#38BDF8"
-            [calc]="#FB923C"
-            [term]="#4ADE80"
-            [settings]="#94A3B8"
-            [clock]="#60A5FA"
-            [wifi]="#22D3EE"
-            [users]="#A78BFA"
-            [market]="#F472B6"
-            [power]="#EF4444"
-            [all]="#E2E8F0"
+            [logo]="#FFFFFF" [files]="#FACC15" [notes]="#38BDF8" [calc]="#FB923C"
+            [term]="#4ADE80" [settings]="#94A3B8" [all]="#E2E8F0" [power]="#EF4444"
+            [users]="#A78BFA" [wifi]="#22D3EE"
           )
-
           declare -A ICON_BG=(
-            [logo]="#2563EB"
-            [files]="#1E293B"
-            [notes]="#0C4A6E"
-            [calc]="#431407"
-            [term]="#052E16"
-            [settings]="#1E293B"
-            [clock]="#172554"
-            [wifi]="#083344"
-            [users]="#2E1065"
-            [market]="#500724"
-            [power]="#450A0A"
-            [all]="#1E293B"
+            [logo]="#2563EB" [files]="#1E293B" [notes]="#0C4A6E" [calc]="#431407"
+            [term]="#052E16" [settings]="#1E293B" [all]="#1E293B" [power]="#450A0A"
+            [users]="#2E1065" [wifi]="#083344"
           )
 
           for k in "${!ICON_SLUGS[@]}"; do
-            slug="${ICON_SLUGS[$k]}"
-            fg="${ICON_FG[$k]}"
-            bg="${ICON_BG[$k]}"
-            url="https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/${slug}.svg"
-            curl -fsSL --retry 3 --max-time 15 "$url" -o "/tmp/${k}.svg" || true
+            slug="${ICON_SLUGS[$k]}"; fg="${ICON_FG[$k]}"; bg="${ICON_BG[$k]}"
+            curl -fsSL --retry 3 --max-time 15 "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/${slug}.svg" -o "/tmp/${k}.svg" || true
             if [ -s "/tmp/${k}.svg" ]; then
-              sed -i "s/currentColor/${fg}/g" "/tmp/${k}.svg"
-              sed -i 's/stroke-width="2"/stroke-width="2.4"/g' "/tmp/${k}.svg"
+              sed -i "s/currentColor/${fg}/g; s/stroke-width=\"2\"/stroke-width=\"2.4\"/g" "/tmp/${k}.svg"
               rsvg-convert -w 48 -h 48 "/tmp/${k}.svg" -o "/tmp/${k}_fg.png" || true
             fi
             python3 - "$k" "$bg" <<'PYEOF'
           import sys, os
           from PIL import Image, ImageDraw
-
           k, bg_hex = sys.argv[1], sys.argv[2]
           bg_rgb = tuple(int(bg_hex.lstrip('#')[i:i+2], 16) for i in (0, 2, 4)) + (255,)
           canvas = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
           d = ImageDraw.Draw(canvas)
           d.rounded_rectangle([2, 2, 62, 62], radius=14, fill=bg_rgb)
-
           fg_path = f"/tmp/{k}_fg.png"
           if os.path.exists(fg_path) and os.path.getsize(fg_path) > 0:
-              fg = Image.open(fg_path).convert("RGBA")
-              canvas.alpha_composite(fg, (8, 8))
+              canvas.alpha_composite(Image.open(fg_path).convert("RGBA"), (8, 8))
           else:
-              # Clean geometric fallback if offline
               d.rectangle([18, 18, 46, 46], outline=(255, 255, 255, 255), width=4)
-
           canvas.save(f"assets/{k}.png")
           PYEOF
           done
 
-          cat <<'PYEOF' > /tmp/icons_to_h.py
+          python3 - <<'PYEOF'
           from PIL import Image
-          import os
-
-          names = ["logo","files","notes","calc","term","settings","clock","wifi","users","market","power","all"]
+          names = ["logo","files","notes","calc","term","settings","all","power","users","wifi"]
           with open("src/icons_pack.h", "w") as f:
-              f.write("#ifndef ICONS_PACK_H\n#define ICONS_PACK_H\n#include <stdint.h>\n")
-              f.write("#define ICON_SZ 32\n")
+              f.write("#ifndef ICONS_PACK_H\n#define ICONS_PACK_H\n#include <stdint.h>\n#define ICON_SZ 32\n")
               for name in names:
-                  p = f"assets/{name}.png"
-                  img = Image.open(p).convert("RGBA").resize((32, 32), Image.LANCZOS)
-                  px = list(img.getdata())
-                  f.write(f"static const uint32_t ICO_{name.upper()}[32*32] = {{\n")
-                  for i, (r, g, b, a) in enumerate(px):
-                      val = (0xFF << 24) | (r << 16) | (g << 8) | b
-                      f.write(f"0x{val:08X}U,")
-                      if (i + 1) % 8 == 0:
-                          f.write("\n")
+                  px = list(Image.open(f"assets/{name}.png").convert("RGBA").resize((32, 32), Image.LANCZOS).getdata())
+                  f.write(f"static const uint32_t ICO_{name.upper()}[32*32] = {{")
+                  f.write(",".join(f"0x{(0xFF000000|(r<<16)|(g<<8)|b):08X}U" for r,g,b,a in px))
                   f.write("};\n")
-              f.write("static const uint32_t* const ICON_TABLE[12] = {\n")
-              f.write("  ICO_LOGO, ICO_FILES, ICO_NOTES, ICO_CALC, ICO_TERM, ICO_SETTINGS,\n")
-              f.write("  ICO_CLOCK, ICO_WIFI, ICO_USERS, ICO_MARKET, ICO_POWER, ICO_ALL\n")
-              f.write("};\n#endif\n")
+              f.write("static const uint32_t* const ICON_TABLE[10] = {ICO_LOGO,ICO_FILES,ICO_NOTES,ICO_CALC,ICO_TERM,ICO_SETTINGS,ICO_ALL,ICO_POWER,ICO_USERS,ICO_WIFI};\n#endif\n")
           PYEOF
-          python3 /tmp/icons_to_h.py
-          cp assets/logo.png iso/system/ico.png 2>/dev/null || true
+
+          cat <<'EOF' > iso/system/app/pkg_index.cfg
+          SYS_DIR=/system/app
+          USER_DIR=/data/apps
+          ALLOW_USER_REMOVE=1
+          EOF
 
       - name: Linker and Multiboot stub
         run: |
@@ -142,7 +95,6 @@ jobs:
               .bss BLOCK(4K) : ALIGN(4K) { *(COMMON) *(.bss) }
           }
           EOF
-
           cat <<'EOF' > src/boot.asm
           MBALIGN  equ 1 << 0
           MEMINFO  equ 1 << 1
@@ -150,24 +102,13 @@ jobs:
           FLAGS    equ MBALIGN | MEMINFO | VIDINFO
           MAGIC    equ 0x1BADB002
           CHECKSUM equ -(MAGIC + FLAGS)
-
           section .multiboot
           align 4
-              dd MAGIC
-              dd FLAGS
-              dd CHECKSUM
-              dd 0, 0, 0, 0, 0
-              dd 0
-              dd 640
-              dd 480
-              dd 32
-
+              dd MAGIC, FLAGS, CHECKSUM, 0,0,0,0,0, 0, 640, 480, 32
           section .bss
           align 16
-          stack_bottom:
               resb 32768
           stack_top:
-
           section .text
           global _start
           extern kernel_main
@@ -176,10 +117,7 @@ jobs:
               push ebx
               push eax
               call kernel_main
-          .hang:
-              cli
-              hlt
-              jmp .hang
+          .hang: cli; hlt; jmp .hang
           EOF
 
       - name: Dyano OS Kernel
@@ -188,285 +126,601 @@ jobs:
           #include <stdint.h>
           #include "icons_pack.h"
 
+          #define REC_BG         0x0284C7
+          #define REC_CARD       0x0369A1
+          #define REC_BORDER     0xBAE6FD
+          #define ATA_DATA       0x1F0
+          #define ATA_SEC_CNT    0x1F2
+          #define ATA_LBA_LO     0x1F3
+          #define ATA_LBA_MID    0x1F4
+          #define ATA_LBA_HI     0x1F5
+          #define ATA_DRIVE_HEAD 0x1F6
+          #define ATA_CMD_STATUS 0x1F7
+          #define PCI_ADDR       0xCF8
+          #define PCI_DATA       0xCFC
+
           typedef struct {
-              uint32_t flags; uint32_t mem_lower; uint32_t mem_upper; uint32_t boot_device;
-              uint32_t cmdline; uint32_t mods_count; uint32_t mods_addr; uint32_t syms[4];
-              uint32_t mmap_length; uint32_t mmap_addr; uint32_t drives_length; uint32_t drives_addr;
-              uint32_t config_table; uint32_t boot_loader_name; uint32_t apm_table;
-              uint32_t vbe_control_info; uint32_t vbe_mode_info; uint16_t vbe_mode;
-              uint16_t vbe_interface_seg; uint16_t vbe_interface_off; uint16_t vbe_interface_len;
-              uint64_t framebuffer_addr; uint32_t framebuffer_pitch;
-              uint32_t framebuffer_width; uint32_t framebuffer_height;
-              uint8_t  framebuffer_bpp; uint8_t framebuffer_type;
-              uint16_t reserved;
-              uint8_t  red_pos; uint8_t red_mask;
-              uint8_t  green_pos; uint8_t green_mask;
-              uint8_t  blue_pos; uint8_t blue_mask;
+              uint32_t flags, mem_lower, mem_upper, boot_device, cmdline, mods_count, mods_addr, syms[4];
+              uint32_t mmap_length, mmap_addr, drives_length, drives_addr, config_table, boot_loader_name, apm_table;
+              uint32_t vbe_control_info, vbe_mode_info;
+              uint16_t vbe_mode, vbe_interface_seg, vbe_interface_off, vbe_interface_len;
+              uint64_t framebuffer_addr;
+              uint32_t framebuffer_pitch, framebuffer_width, framebuffer_height;
+              uint8_t  framebuffer_bpp, framebuffer_type, reserved;
+              uint8_t  red_pos, red_mask, green_pos, green_mask, blue_pos, blue_mask;
           } __attribute__((packed)) multiboot_info_t;
 
-          typedef struct { char name[16]; char pass[16]; } user_acc_t;
+          typedef struct { char name[20]; char dir[20]; char content[96]; int is_dir; int used; } vnode_t;
+          typedef struct {
+              int found_rtl8139, found_e1000, found_ac97, found_uhci, found_ahci, found_ata, pci_count;
+              uint32_t rtl_io_base, ac97_io;
+          } hw_scan_t;
+          typedef struct { const char* name; int tz_offset; } country_tz_t;
 
           static uint8_t* fb_phys = 0;
           static uint32_t fb_w = 640, fb_h = 480, fb_pitch = 2560;
-          static uint8_t  fb_bpp = 32;
-          static uint8_t  r_pos = 16, r_mask = 8, g_pos = 8, g_mask = 8, b_pos = 0, b_mask = 8;
-          static int fb_ready = 0;
+          static uint8_t  fb_bpp = 32, r_pos = 16, r_mask = 8, g_pos = 8, g_mask = 8, b_pos = 0, b_mask = 8;
+          static int fb_ready = 0, disk_installed = 0;
 
-          static uint32_t backbuf[640 * 480];
-          static uint32_t prevbuf[640 * 480];
+          static uint32_t backbuf[640 * 480], prevbuf[640 * 480], cursor_save[12 * 12];
+          static int cursor_saved_x = -1, cursor_saved_y = -1;
 
-          static const char* langs[24] = {
-              "EN","AR","FR","ES","DE","IT",
-              "PT","RU","TR","ZH","JA","KO",
-              "HI","ID","NL","PL","SV","NO",
-              "DA","FI","EL","CS","RO","UK"
+          static const char* lang_names[24] = {
+              "English","Arabic","French","Spanish","German","Italian",
+              "Portuguese","Russian","Turkish","Chinese","Japanese","Korean",
+              "Hindi","Indonesian","Dutch","Polish","Swedish","Norwegian",
+              "Danish","Finnish","Greek","Czech","Romanian","Ukrainian"
           };
-          static int lang_sel = 0;
+          static const country_tz_t countries[8] = {
+              {"EGYPT", 2}, {"SAUDI", 3}, {"UAE", 4}, {"UK", 0},
+              {"GERMANY", 1}, {"TURKEY", 3}, {"JAPAN", 9}, {"USA-EST", -5}
+          };
 
-          enum { STAGE_SETUP = 0, STAGE_BOOT_MENU, STAGE_SPLASH, STAGE_LOCK, STAGE_DESKTOP };
-          static int stage = STAGE_SETUP;
-          static int setup_tab = 0;
-          static int install_pct = 0;
-          static int spin_frame = 0;
-          static int splash_ticks = 0;
+          enum { STAGE_SETUP = 0, STAGE_BOOT_MENU, STAGE_SPLASH, STAGE_LOCK, STAGE_DESKTOP, STAGE_RECOVERY };
+          static int stage = STAGE_SETUP, setup_tab = 0, lang_sel = 0, country_sel = 0, pass_enabled = 1;
+          static int install_pct = 0, spin_frame = 0, splash_ticks = 0, net_mode = 0, rec_page = 0;
+          static int rec_confirm_reset = 0, lba0_ok = 0, lba1_ok = 0;
+          static char rec_status[48] = "READY";
+          static char user_name[16] = "HAZEM", user_pass[16] = "1234";
+          static hw_scan_t hw = {0};
+          static uint8_t rtl_rx_buf[8192 + 16 + 1500] __attribute__((aligned(16)));
 
-          static user_acc_t users[1] = {{"", ""}};
-          static int wifi_sel = 0, save_dir_sel = 0, dark_theme = 1, sound_on = 1;
-          static int mx = 320, my = 240, mbtn = 0, prev_btn = 0;
+          static vnode_t vfs[32];
+          static int active_file_idx = -1, active_app = 0, all_menu_open = 0, net_connected = 0;
+          static int focus_field = 0;
+          static char cur_dir[20] = "/storage/home";
+          static char note_buf[96] = ""; static int note_len = 0;
+          static char new_name_buf[18] = "NOTE.TXT"; static int new_name_len = 8;
+
+          static int calc_a = 0, calc_b = 0, calc_op = 0, calc_res = 0, calc_entering_b = 0;
+          static char term_cmd[40] = ""; static int term_cmd_len = 0;
+          static char term_out[64] = "LS PWD DISK HW BEEP SAVE CLEAR";
+          static char rec_cmd[40] = ""; static int rec_cmd_len = 0;
+          static char rec_out[64] = "CMDS: HELP DISK HW RTC BEEP WIPE CLEAR";
           static char pass_buf[16] = ""; static int pass_len = 0, pass_err = 0;
+          static int mx = 320, my = 240, mbtn = 0, prev_btn = 0;
 
           static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r; }
           static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
+          static inline uint16_t inw(uint16_t p){ uint16_t r; __asm__ volatile("inw %1,%0":"=a"(r):"Nd"(p)); return r; }
+          static inline void outw(uint16_t p, uint16_t v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
+          static inline uint32_t inl(uint16_t p){ uint32_t r; __asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p)); return r; }
+          static inline void outl(uint16_t p, uint32_t v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
           static void delay(volatile uint32_t n){ while(n--){} }
 
-          static void str_eq_init(void){}
           static int str_eq(const char* a, const char* b){ int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==0&&b[i]==0; }
+          static void str_copy(char* d, const char* s){ int i=0; while(s[i]){ d[i]=s[i]; i++; } d[i]=0; }
 
-          static void px(int x,int y,uint32_t c){ if(x<0||y<0||x>=640||y>=480) return; backbuf[y*640+x]=c; }
+          static void pc_speaker_beep(uint16_t freq_hz, uint32_t dur){
+              if(!freq_hz) return;
+              uint16_t div = (uint16_t)(1193180U / freq_hz);
+              outb(0x43,0xB6); outb(0x42,div&0xFF); outb(0x42,(div>>8)&0xFF);
+              uint8_t t=inb(0x61); if((t&3)!=3) outb(0x61,t|3);
+              delay(dur); outb(0x61,inb(0x61)&~3);
+          }
+
+          static uint8_t cmos_read(uint8_t r){ outb(0x70,r); return inb(0x71); }
+          static uint8_t bcd2bin(uint8_t v){ return (v&0x0F)+((v>>4)*10); }
+          static void read_rtc_time(int* hh, int* mm, int* ss){
+              int g=0; while((cmos_read(0x0A)&0x80)&&g++<10000){}
+              int h=(bcd2bin(cmos_read(0x04))+countries[country_sel].tz_offset)%24; if(h<0) h+=24;
+              *hh=h; *mm=bcd2bin(cmos_read(0x02)); *ss=bcd2bin(cmos_read(0x00));
+          }
+
+          static int ata_wait_bsy(void){ uint32_t t=100000; while(t--&&(inb(ATA_CMD_STATUS)&0x80)){} return (inb(ATA_CMD_STATUS)&0x80)==0; }
+          static int ata_wait_drq(void){ uint32_t t=100000; while(t--&&!(inb(ATA_CMD_STATUS)&0x08)){ if(inb(ATA_CMD_STATUS)&0x01) return 0; } return (inb(ATA_CMD_STATUS)&0x08)!=0; }
+          static int ata_read_sector(uint32_t lba, uint8_t* buf){
+              if(!ata_wait_bsy()) return 0;
+              outb(ATA_DRIVE_HEAD,0xE0|((lba>>24)&0x0F)); outb(ATA_SEC_CNT,1);
+              outb(ATA_LBA_LO,lba&0xFF); outb(ATA_LBA_MID,(lba>>8)&0xFF); outb(ATA_LBA_HI,(lba>>16)&0xFF);
+              outb(ATA_CMD_STATUS,0x20); if(!ata_wait_drq()) return 0;
+              for(int i=0;i<256;i++){ uint16_t w=inw(ATA_DATA); buf[i*2]=w&0xFF; buf[i*2+1]=(w>>8)&0xFF; }
+              return 1;
+          }
+          static int ata_write_sector(uint32_t lba, const uint8_t* buf){
+              if(!ata_wait_bsy()) return 0;
+              outb(ATA_DRIVE_HEAD,0xE0|((lba>>24)&0x0F)); outb(ATA_SEC_CNT,1);
+              outb(ATA_LBA_LO,lba&0xFF); outb(ATA_LBA_MID,(lba>>8)&0xFF); outb(ATA_LBA_HI,(lba>>16)&0xFF);
+              outb(ATA_CMD_STATUS,0x30); if(!ata_wait_drq()) return 0;
+              for(int i=0;i<256;i++){ uint16_t w=(uint16_t)buf[i*2]|((uint16_t)buf[i*2+1]<<8); outw(ATA_DATA,w); }
+              outb(ATA_CMD_STATUS,0xE7); ata_wait_bsy(); return 1;
+          }
+
+          static uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off){
+              outl(PCI_ADDR,(1U<<31)|((uint32_t)bus<<16)|((uint32_t)slot<<11)|((uint32_t)func<<8)|(off&0xFC));
+              return inl(PCI_DATA);
+          }
+          static void rtl8139_init(uint32_t io){
+              if(!io) return;
+              outb((uint16_t)(io+0x52),0x00); outb((uint16_t)(io+0x37),0x10);
+              uint32_t t=100000; while(t--&&(inb((uint16_t)(io+0x37))&0x10)){}
+              outl((uint16_t)(io+0x30),(uint32_t)(uintptr_t)rtl_rx_buf);
+              outb((uint16_t)(io+0x37),0x0C);
+              outl((uint16_t)(io+0x44),0x0F|(1<<7));
+          }
+          static void pci_scan_devices(void){
+              hw.found_rtl8139=hw.found_e1000=hw.found_ac97=hw.found_uhci=hw.found_ahci=hw.pci_count=0;
+              hw.found_ata=(inb(ATA_CMD_STATUS)!=0xFF);
+              for(uint8_t b=0;b<4;b++) for(uint8_t s=0;s<32;s++){
+                  uint32_t id=pci_read32(b,s,0,0); if(id==0xFFFFFFFF) continue; hw.pci_count++;
+                  uint16_t v=id&0xFFFF, d=(id>>16)&0xFFFF;
+                  uint32_t cls=pci_read32(b,s,0,0x08)>>16, bar0=pci_read32(b,s,0,0x10);
+                  if(v==0x10EC&&d==0x8139){ hw.found_rtl8139=1; hw.rtl_io_base=bar0&~3U; rtl8139_init(hw.rtl_io_base); }
+                  else if(v==0x8086&&(d==0x100E||d==0x10D3)) hw.found_e1000=1;
+                  else if(v==0x8086&&d==0x2415){ hw.found_ac97=1; hw.ac97_io=bar0&~3U; }
+                  else if(cls==0x0C03) hw.found_uhci=1;
+                  else if(cls==0x0106) hw.found_ahci=1;
+              }
+          }
+
+          static void vfs_add(const char* dir, const char* name, const char* content, int is_dir){
+              for(int i=0;i<32;i++) if(vfs[i].used && str_eq(vfs[i].dir,dir) && str_eq(vfs[i].name,name)){ if(!is_dir) str_copy(vfs[i].content,content); return; }
+              for(int i=0;i<32;i++) if(!vfs[i].used){
+                  vfs[i].used=1; vfs[i].is_dir=is_dir;
+                  str_copy(vfs[i].dir,dir); str_copy(vfs[i].name,name); str_copy(vfs[i].content,content);
+                  return;
+              }
+          }
+          static void vfs_delete(int idx){
+              if(idx<0||idx>=32||!vfs[idx].used) return;
+              if(str_eq(vfs[idx].dir,"/system")||str_eq(vfs[idx].dir,"/system/app")) return;
+              vfs[idx].used=0; if(active_file_idx==idx) active_file_idx=-1;
+          }
+          static void init_vfs(void){
+              vfs_add("/","system","",1); vfs_add("/","data","",1); vfs_add("/","storage","",1);
+              vfs_add("/system","app","",1); vfs_add("/data","apps","",1); vfs_add("/storage","home","",1);
+              vfs_add("/system/app","PKG.CFG","SYS=/system/app USER=/data/apps",0);
+              vfs_add("/data/apps","SAMPLE.APP","VER=1.0 ENTRY=MAIN",0);
+              vfs_add("/storage/home","README.TXT","DYANO OS 32BIT READY",0);
+          }
+
+          static void save_disk_state(void){
+              uint8_t sec[512]; for(int i=0;i<512;i++) sec[i]=0;
+              const char* m="DYANO32"; for(int i=0;m[i];i++) sec[i]=m[i];
+              sec[8]=lang_sel; sec[9]=pass_enabled?1:0; sec[10]=net_mode; sec[11]=country_sel;
+              for(int i=0;i<15&&user_name[i];i++) sec[16+i]=user_name[i];
+              for(int i=0;i<15&&user_pass[i];i++) sec[32+i]=user_pass[i];
+              if(ata_write_sector(1,sec)) disk_installed=1;
+              int slot=0;
+              for(int i=0;i<32&&slot<4;i++){
+                  if(!vfs[i].used||vfs[i].is_dir||str_eq(vfs[i].dir,"/system/app")) continue;
+                  for(int k=0;k<512;k++) sec[k]=0;
+                  for(int k=0;k<19&&vfs[i].name[k];k++) sec[k]=vfs[i].name[k];
+                  for(int k=0;k<95&&vfs[i].content[k];k++) sec[32+k]=vfs[i].content[k];
+                  ata_write_sector(2+slot,sec); slot++;
+              }
+          }
+          static void load_disk_state(void){
+              uint8_t sec[512];
+              if(!ata_read_sector(1,sec)) return;
+              if(sec[0]=='D'&&sec[1]=='Y'&&sec[2]=='A'&&sec[3]=='N'&&sec[4]=='O'){
+                  disk_installed=1; lang_sel=sec[8]%24; pass_enabled=sec[9]?1:0; net_mode=sec[10]%3; country_sel=sec[11]%8;
+                  for(int i=0;i<15;i++){ user_name[i]=sec[16+i]; user_pass[i]=sec[32+i]; }
+                  user_name[15]=0; user_pass[15]=0;
+                  for(int s=0;s<4;s++) if(ata_read_sector(2+s,sec) && sec[0]){
+                      char fn[20], fc[96];
+                      for(int k=0;k<19;k++) fn[k]=sec[k]; fn[19]=0;
+                      for(int k=0;k<95;k++) fc[k]=sec[32+k]; fc[95]=0;
+                      vfs_add("/storage/home",fn,fc,0);
+                  }
+                  stage=STAGE_BOOT_MENU;
+              }
+          }
+
+          static void run_disk_diag(void){
+              uint8_t buf[512];
+              lba0_ok = ata_read_sector(0, buf);
+              lba1_ok = ata_read_sector(1, buf);
+              pci_scan_devices();
+              str_copy(rec_status, (lba0_ok||lba1_ok) ? "LBA DIAG: OK" : "LBA DIAG: NO DISK");
+          }
+
+          static void factory_reset_disk(void){
+              uint8_t zero[512]; for(int i=0;i<512;i++) zero[i]=0;
+              for(uint32_t lba=1;lba<=5;lba++) ata_write_sector(lba,zero);
+              disk_installed=0; lang_sel=0; country_sel=0; pass_enabled=1; net_mode=0;
+              str_copy(user_name,"HAZEM"); str_copy(user_pass,"1234");
+              pass_len=pass_err=0; pass_buf[0]=0;
+              for(int i=0;i<32;i++) vfs[i].used=0;
+              active_file_idx=-1; str_copy(cur_dir,"/storage/home"); init_vfs();
+              setup_tab=install_pct=rec_confirm_reset=0;
+              str_copy(rec_status,"FACTORY RESET DONE");
+              stage=STAGE_SETUP;
+          }
+
+          static void go_parent_dir(void){
+              if(str_eq(cur_dir,"/")) return;
+              int last=-1; for(int i=0;cur_dir[i];i++) if(cur_dir[i]=='/') last=i;
+              if(last<=0) str_copy(cur_dir,"/"); else cur_dir[last]=0;
+          }
+          static void build_child_path(const char* name, char* out){
+              int k=0; for(int i=0;cur_dir[i];i++) out[k++]=cur_dir[i];
+              if(!str_eq(cur_dir,"/")) out[k++]='/';
+              for(int i=0;name[i];i++) out[k++]=name[i]; out[k]=0;
+          }
+
+          static void px(int x,int y,uint32_t c){ if(x>=0&&y>=0&&x<640&&y<480) backbuf[y*640+x]=c; }
           static void rect(int x,int y,int w,int h,uint32_t c){ for(int j=y;j<y+h;j++) for(int i=x;i<x+w;i++) px(i,j,c); }
           static void border(int x,int y,int w,int h,uint32_t c){ rect(x,y,w,1,c); rect(x,y+h-1,w,1,c); rect(x,y,1,h,c); rect(x+w-1,y,1,h,c); }
           static void circle(int cx,int cy,int r,uint32_t c){ for(int j=-r;j<=r;j++) for(int i=-r;i<=r;i++) if(i*i+j*j<=r*r) px(cx+i,cy+j,c); }
-
-          static void blit_pack(int idx, int dx, int dy, int dw, int dh){
-              const uint32_t* src = ICON_TABLE[idx];
-              for(int j=0;j<dh;j++){ uint32_t sy=(j*ICON_SZ)/dh;
-                  for(int i=0;i<dw;i++){ uint32_t sx=(i*ICON_SZ)/dw; px(dx+i,dy+j,src[sy*ICON_SZ+sx]&0x00FFFFFF); } }
+          static void blit_pack(int idx,int dx,int dy,int dw,int dh){
+              const uint32_t* s=ICON_TABLE[idx];
+              for(int j=0;j<dh;j++){ uint32_t sy=(j*ICON_SZ)/dh; for(int i=0;i<dw;i++){ uint32_t sx=(i*ICON_SZ)/dw; px(dx+i,dy+j,s[sy*ICON_SZ+sx]&0x00FFFFFF); } }
           }
 
           static uint8_t glyph(char ch,int row){
               if(ch>='a'&&ch<='z') ch-=32;
               switch(ch){
-                  case '0':{static uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E};return g[row];}
-                  case '1':{static uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E};return g[row];}
-                  case '2':{static uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F};return g[row];}
-                  case '3':{static uint8_t g[7]={0x1F,0x02,0x04,0x02,0x01,0x11,0x0E};return g[row];}
-                  case '4':{static uint8_t g[7]={0x12,0x12,0x12,0x1F,0x02,0x02,0x02};return g[row];}
-                  case '5':{static uint8_t g[7]={0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E};return g[row];}
-                  case '6':{static uint8_t g[7]={0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E};return g[row];}
-                  case '7':{static uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x08,0x08};return g[row];}
-                  case '8':{static uint8_t g[7]={0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E};return g[row];}
-                  case '9':{static uint8_t g[7]={0x0E,0x11,0x11,0x0F,0x01,0x11,0x0E};return g[row];}
-                  case 'A':{static uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
-                  case 'B':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};return g[row];}
-                  case 'C':{static uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};return g[row];}
-                  case 'D':{static uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};return g[row];}
-                  case 'E':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};return g[row];}
-                  case 'F':{static uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};return g[row];}
-                  case 'G':{static uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};return g[row];}
-                  case 'H':{static uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11};return g[row];}
-                  case 'I':{static uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};return g[row];}
-                  case 'J':{static uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C};return g[row];}
-                  case 'K':{static uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11};return g[row];}
-                  case 'L':{static uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F};return g[row];}
-                  case 'M':{static uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11};return g[row];}
-                  case 'N':{static uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11};return g[row];}
-                  case 'O':{static uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
-                  case 'P':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};return g[row];}
-                  case 'R':{static uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};return g[row];}
-                  case 'S':{static uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};return g[row];}
-                  case 'T':{static uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04};return g[row];}
-                  case 'U':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E};return g[row];}
-                  case 'V':{static uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04};return g[row];}
-                  case 'W':{static uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11};return g[row];}
-                  case 'Y':{static uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04};return g[row];}
-                  case 'Z':{static uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};return g[row];}
+                  case '0':{static uint8_t g[7]={14,17,19,21,25,17,14};return g[row];}
+                  case '1':{static uint8_t g[7]={4,12,4,4,4,4,14};return g[row];}
+                  case '2':{static uint8_t g[7]={14,17,1,2,4,8,31};return g[row];}
+                  case '3':{static uint8_t g[7]={31,2,4,2,1,17,14};return g[row];}
+                  case '4':{static uint8_t g[7]={18,18,18,31,2,2,2};return g[row];}
+                  case '5':{static uint8_t g[7]={31,16,30,1,1,17,14};return g[row];}
+                  case '6':{static uint8_t g[7]={14,16,30,17,17,17,14};return g[row];}
+                  case '7':{static uint8_t g[7]={31,1,2,4,8,8,8};return g[row];}
+                  case '8':{static uint8_t g[7]={14,17,17,14,17,17,14};return g[row];}
+                  case '9':{static uint8_t g[7]={14,17,17,15,1,17,14};return g[row];}
+                  case 'A':{static uint8_t g[7]={14,17,17,31,17,17,17};return g[row];}
+                  case 'B':{static uint8_t g[7]={30,17,17,30,17,17,30};return g[row];}
+                  case 'C':{static uint8_t g[7]={14,17,16,16,16,17,14};return g[row];}
+                  case 'D':{static uint8_t g[7]={28,18,17,17,17,18,28};return g[row];}
+                  case 'E':{static uint8_t g[7]={31,16,16,30,16,16,31};return g[row];}
+                  case 'F':{static uint8_t g[7]={31,16,16,30,16,16,16};return g[row];}
+                  case 'G':{static uint8_t g[7]={14,17,16,23,17,17,15};return g[row];}
+                  case 'H':{static uint8_t g[7]={17,17,17,31,17,17,17};return g[row];}
+                  case 'I':{static uint8_t g[7]={14,4,4,4,4,4,14};return g[row];}
+                  case 'J':{static uint8_t g[7]={7,2,2,2,18,18,12};return g[row];}
+                  case 'K':{static uint8_t g[7]={17,18,20,24,20,18,17};return g[row];}
+                  case 'L':{static uint8_t g[7]={16,16,16,16,16,16,31};return g[row];}
+                  case 'M':{static uint8_t g[7]={17,27,21,21,17,17,17};return g[row];}
+                  case 'N':{static uint8_t g[7]={17,25,21,19,17,17,17};return g[row];}
+                  case 'O':{static uint8_t g[7]={14,17,17,17,17,17,14};return g[row];}
+                  case 'P':{static uint8_t g[7]={30,17,17,30,16,16,16};return g[row];}
+                  case 'Q':{static uint8_t g[7]={14,17,17,17,21,18,13};return g[row];}
+                  case 'R':{static uint8_t g[7]={30,17,17,30,20,18,17};return g[row];}
+                  case 'S':{static uint8_t g[7]={15,16,16,14,1,1,30};return g[row];}
+                  case 'T':{static uint8_t g[7]={31,4,4,4,4,4,4};return g[row];}
+                  case 'U':{static uint8_t g[7]={17,17,17,17,17,17,14};return g[row];}
+                  case 'V':{static uint8_t g[7]={17,17,17,17,17,10,4};return g[row];}
+                  case 'W':{static uint8_t g[7]={17,17,17,21,21,27,17};return g[row];}
+                  case 'X':{static uint8_t g[7]={17,17,10,4,10,17,17};return g[row];}
+                  case 'Y':{static uint8_t g[7]={17,17,10,4,4,4,4};return g[row];}
+                  case 'Z':{static uint8_t g[7]={31,1,2,4,8,16,31};return g[row];}
+                  case '.':{static uint8_t g[7]={0,0,0,0,0,12,12};return g[row];}
+                  case '/':{static uint8_t g[7]={1,2,2,4,8,8,16};return g[row];}
+                  case ':':{static uint8_t g[7]={0,4,4,0,4,4,0};return g[row];}
+                  case '-':{static uint8_t g[7]={0,0,0,31,0,0,0};return g[row];}
                   default: return 0;
               }
           }
-          static void text(int x,int y,const char* s,uint32_t c){
-              while(*s){ for(int r=0;r<7;r++){ uint8_t b=glyph(*s,r); for(int col=0;col<5;col++) if(b&(1<<(4-col))) px(x+col,y+r,c); } x+=6; s++; }
-          }
+          static void text(int x,int y,const char* s,uint32_t c){ while(*s){ for(int r=0;r<7;r++){ uint8_t b=glyph(*s,r); for(int col=0;col<5;col++) if(b&(1<<(4-col))) px(x+col,y+r,c); } x+=6; s++; } }
+          static void draw_int(int x,int y,int v,uint32_t c){ char b[16]; int i=0; if(v<0){b[i++]='-';v=-v;} char t[16]; int k=0; if(v==0)t[k++]='0'; else while(v>0){t[k++]='0'+(v%10);v/=10;} while(k>0)b[i++]=t[--k]; b[i]=0; text(x,y,b,c); }
           static int clicked(int x,int y,int w,int h){ return (mbtn&&!prev_btn&&mx>=x&&mx<=x+w&&my>=y&&my<=y+h); }
 
           static int mouse_wait(int t){ uint32_t k=6000; if(t==0) while(k--&&!(inb(0x64)&1)){} else while(k--&&(inb(0x64)&2)){} return k>0; }
           static void mouse_write(uint8_t v){ if(!mouse_wait(1)) return; outb(0x64,0xD4); if(!mouse_wait(1)) return; outb(0x60,v); }
           static uint8_t mouse_read(void){ if(!mouse_wait(0)) return 0; return inb(0x60); }
           static void mouse_init(void){
-              if(!mouse_wait(1)) return; outb(0x64,0xA8);
-              if(!mouse_wait(1)) return; outb(0x64,0x20);
-              uint8_t st=mouse_read()|2;
-              if(!mouse_wait(1)) return; outb(0x64,0x60);
-              if(!mouse_wait(1)) return; outb(0x60,st);
+              if(!mouse_wait(1)) return; outb(0x64,0xA8); if(!mouse_wait(1)) return; outb(0x64,0x20);
+              uint8_t st=mouse_read()|2; if(!mouse_wait(1)) return; outb(0x64,0x60); if(!mouse_wait(1)) return; outb(0x60,st);
               mouse_write(0xF6); mouse_read(); mouse_write(0xF4); mouse_read();
           }
 
           static char sc_char(uint8_t sc){
-              if(sc>=0x02&&sc<=0x0A) return '1'+(sc-0x02);
-              if(sc==0x0B) return '0'; if(sc==0x39) return ' ';
+              if(sc>=0x02&&sc<=0x0A) return '1'+(sc-0x02); if(sc==0x0B) return '0'; if(sc==0x39) return ' ';
+              if(sc==0x34) return '.'; if(sc==0x35) return '/';
               if(sc==0x1E) return 'A'; if(sc==0x30) return 'B'; if(sc==0x2E) return 'C'; if(sc==0x20) return 'D';
               if(sc==0x12) return 'E'; if(sc==0x21) return 'F'; if(sc==0x22) return 'G'; if(sc==0x23) return 'H';
               if(sc==0x17) return 'I'; if(sc==0x24) return 'J'; if(sc==0x25) return 'K'; if(sc==0x26) return 'L';
               if(sc==0x32) return 'M'; if(sc==0x31) return 'N'; if(sc==0x18) return 'O'; if(sc==0x19) return 'P';
               if(sc==0x10) return 'Q'; if(sc==0x13) return 'R'; if(sc==0x1F) return 'S'; if(sc==0x14) return 'T';
               if(sc==0x16) return 'U'; if(sc==0x2F) return 'V'; if(sc==0x11) return 'W'; if(sc==0x2D) return 'X';
-              if(sc==0x15) return 'Y'; if(sc==0x2C) return 'Z';
-              return 0;
+              if(sc==0x15) return 'Y'; if(sc==0x2C) return 'Z'; return 0;
+          }
+
+          static void exec_term_cmd(void){
+              term_cmd[term_cmd_len]=0;
+              if(str_eq(term_cmd,"CLEAR")) str_copy(term_out,"");
+              else if(str_eq(term_cmd,"DISK")) str_copy(term_out,disk_installed?"ATA LBA1: INSTALLED":"ATA LBA1: READY");
+              else if(str_eq(term_cmd,"HW")) str_copy(term_out,hw.found_rtl8139?"NIC: RTL8139":(hw.found_e1000?"NIC: E1000":"NIC: NONE"));
+              else if(str_eq(term_cmd,"BEEP")){ pc_speaker_beep(880,120000); str_copy(term_out,"BEEP OK"); }
+              else if(str_eq(term_cmd,"SAVE")){ save_disk_state(); str_copy(term_out,"SAVED TO ATA"); }
+              else if(str_eq(term_cmd,"PWD")) str_copy(term_out,cur_dir);
+              else if(str_eq(term_cmd,"LS")){
+                  str_copy(term_out,"");
+                  for(int i=0;i<32;i++) if(vfs[i].used&&str_eq(vfs[i].dir,cur_dir)){
+                      int k=0; while(term_out[k]) k++;
+                      for(int j=0;vfs[i].name[j]&&k<60;j++) term_out[k++]=vfs[i].name[j];
+                      term_out[k++]=' '; term_out[k]=0;
+                  }
+              } else str_copy(term_out,"LS PWD DISK HW BEEP SAVE CLEAR");
+              term_cmd_len=0; term_cmd[0]=0;
+          }
+
+          static void exec_rec_cmd(void){
+              rec_cmd[rec_cmd_len]=0;
+              if(str_eq(rec_cmd,"CLEAR")) str_copy(rec_out,"");
+              else if(str_eq(rec_cmd,"HELP")) str_copy(rec_out,"DISK HW RTC BEEP WIPE CLEAR");
+              else if(str_eq(rec_cmd,"DISK")) str_copy(rec_out,disk_installed?"LBA1: INSTALLED":"LBA1: EMPTY");
+              else if(str_eq(rec_cmd,"HW")) str_copy(rec_out,hw.found_rtl8139?"PCI RTL8139 OK":(hw.found_e1000?"PCI E1000 OK":"NO NIC"));
+              else if(str_eq(rec_cmd,"RTC")){ int h=0,m=0,s=0; read_rtc_time(&h,&m,&s); rec_out[0]='0'+(h/10); rec_out[1]='0'+(h%10); rec_out[2]=':'; rec_out[3]='0'+(m/10); rec_out[4]='0'+(m%10); rec_out[5]=0; }
+              else if(str_eq(rec_cmd,"BEEP")){ pc_speaker_beep(1046,120000); str_copy(rec_out,"BEEP OK"); }
+              else if(str_eq(rec_cmd,"WIPE")){ factory_reset_disk(); return; }
+              else str_copy(rec_out,"UNKNOWN CMD - TYPE HELP");
+              rec_cmd_len=0; rec_cmd[0]=0;
           }
 
           static void poll_input(void){
               prev_btn=mbtn; static uint8_t cyc=0; static int8_t pkt[3]; int guard=0;
-              while((inb(0x64)&1) && guard++<64){
+              while((inb(0x64)&1)&&guard++<64){
                   uint8_t st=inb(0x64), d=inb(0x60);
                   if(st&0x20){ pkt[cyc++]=(int8_t)d; if(cyc==3){ cyc=0; mbtn=pkt[0]&1; mx+=pkt[1]; my-=pkt[2]; if(mx<0)mx=0; if(my<0)my=0; if(mx>=640)mx=639; if(my>=480)my=479; } }
                   else if(!(d&0x80)){
-                      if(stage==STAGE_SETUP && (setup_tab==1 || setup_tab==2)){
-                          char* target=(setup_tab==1)?users[0].name:users[0].pass; int len=0; while(target[len]) len++;
-                          if(d==0x0E && len>0) target[len-1]=0; else if(d==0x1C) setup_tab++; else { char ch=sc_char(d); if(ch&&len<14){ target[len]=ch; target[len+1]=0; } }
+                      if(stage==STAGE_SETUP&&(setup_tab==1||setup_tab==2)){
+                          char* t=(setup_tab==1)?user_name:user_pass; int l=0; while(t[l]) l++;
+                          if(d==0x0E&&l>0) t[l-1]=0; else if(d==0x1C) setup_tab++; else { char ch=sc_char(d); if(ch&&l<14){ t[l]=ch; t[l+1]=0; } }
                       } else if(stage==STAGE_LOCK){
-                          if(d==0x0E && pass_len>0){ pass_buf[--pass_len]=0; pass_err=0; }
-                          else if(d==0x1C){ pass_buf[pass_len]=0; if(users[0].pass[0]==0 || str_eq(pass_buf,users[0].pass)){ pass_err=0; pass_len=0; pass_buf[0]=0; stage=STAGE_DESKTOP; } else { pass_err=1; pass_len=0; pass_buf[0]=0; } }
+                          if(d==0x0E&&pass_len>0){ pass_buf[--pass_len]=0; pass_err=0; }
+                          else if(d==0x1C){ pass_buf[pass_len]=0; if(!pass_enabled||user_pass[0]==0||str_eq(pass_buf,user_pass)){ pass_err=pass_len=pass_buf[0]=0; stage=STAGE_DESKTOP; } else { pass_err=1; pass_len=pass_buf[0]=0; } }
                           else { char ch=sc_char(d); if(ch&&pass_len<15){ pass_buf[pass_len++]=ch; pass_buf[pass_len]=0; pass_err=0; } }
+                      } else if(stage==STAGE_RECOVERY&&rec_page==4){
+                          if(d==0x0E&&rec_cmd_len>0) rec_cmd[--rec_cmd_len]=0;
+                          else if(d==0x1C) exec_rec_cmd();
+                          else { char ch=sc_char(d); if(ch&&rec_cmd_len<38){ rec_cmd[rec_cmd_len++]=ch; rec_cmd[rec_cmd_len]=0; } }
+                      } else if(stage==STAGE_DESKTOP&&active_app==2){
+                          if(d==0x0E&&note_len>0) note_buf[--note_len]=0;
+                          else if(d==0x1C&&note_len<92){ note_buf[note_len++]=' '; note_buf[note_len]=0; }
+                          else { char ch=sc_char(d); if(ch&&note_len<93){ note_buf[note_len++]=ch; note_buf[note_len]=0; } }
+                      } else if(stage==STAGE_DESKTOP&&active_app==1&&focus_field==3){
+                          if(d==0x0E&&new_name_len>0) new_name_buf[--new_name_len]=0;
+                          else if(d==0x1C) focus_field=0;
+                          else { char ch=sc_char(d); if(ch&&new_name_len<16){ new_name_buf[new_name_len++]=ch; new_name_buf[new_name_len]=0; } }
+                      } else if(stage==STAGE_DESKTOP&&active_app==4){
+                          if(d==0x0E&&term_cmd_len>0) term_cmd[--term_cmd_len]=0;
+                          else if(d==0x1C) exec_term_cmd();
+                          else { char ch=sc_char(d); if(ch&&term_cmd_len<38){ term_cmd[term_cmd_len++]=ch; term_cmd[term_cmd_len]=0; } }
+                      } else if(stage==STAGE_DESKTOP&&active_app==5&&(focus_field==1||focus_field==2)){
+                          char* t=(focus_field==1)?user_name:user_pass; int l=0; while(t[l]) l++;
+                          if(d==0x0E&&l>0) t[l-1]=0; else if(d==0x1C) focus_field=0;
+                          else { char ch=sc_char(d); if(ch&&l<14){ t[l]=ch; t[l+1]=0; } }
                       }
                   }
               }
           }
 
-          static void draw_cursor(void){
+          static void restore_cursor_bg(void){ if(cursor_saved_x<0) return; for(int j=0;j<12;j++) for(int i=0;i<12;i++){ int x=cursor_saved_x+i,y=cursor_saved_y+j; if(x>=0&&y>=0&&x<640&&y<480) backbuf[y*640+x]=cursor_save[j*12+i]; } }
+          static void draw_cursor_layer(void){
               static const char* c[10]={"X        ","XX       ","XOX      ","XOOX     ","XOOOX    ","XOOOOX   ","XOOXX    ","XOX      ","XX       ","X        "};
+              cursor_saved_x=mx; cursor_saved_y=my;
+              for(int j=0;j<12;j++) for(int i=0;i<12;i++){ int x=mx+i,y=my+j; cursor_save[j*12+i]=(x>=0&&y>=0&&x<640&&y<480)?backbuf[y*640+x]:0; }
               for(int j=0;j<10;j++) for(int i=0;i<10;i++){ if(c[j][i]=='X') px(mx+i,my+j,0x090D16); else if(c[j][i]=='O') px(mx+i,my+j,0xFFFFFF); }
           }
-
-          static void draw_win11_spinner(int cx, int cy, int r, int frame){
+          static void draw_win11_spinner(int cx,int cy,int r,int frame){
               static const int dx[12]={0,12,20,24,20,12,0,-12,-20,-24,-20,-12};
               static const int dy[12]={-24,-20,-12,0,12,20,24,20,12,0,-12,-20};
-              for(int i=0;i<12;i++){
-                  int dist=(i-frame+12)%12;
-                  if(dist<5){ uint32_t col=(dist==0)?0xFFFFFF:(dist==1)?0x93C5FD:(dist==2)?0x38BDF8:0x1E3A8A;
-                      circle(cx+(dx[i]*r)/24, cy+(dy[i]*r)/24, (dist==0)?4:(dist==1)?3:2, col); }
-              }
+              for(int i=0;i<12;i++){ int dist=(i-frame+12)%12; if(dist<5) circle(cx+(dx[i]*r)/24,cy+(dy[i]*r)/24,(dist==0)?4:(dist==1)?3:2,(dist==0)?0xFFFFFF:(dist==1)?0x93C5FD:0x38BDF8); }
           }
 
           static void draw_setup(void){
-              rect(0,0,640,480,0x0F172A); rect(0,0,112,480,0x111827);
-              blit_pack(0,32,12,48,48);
-              int icons[6]={6,8,5,7,1,2};
-              for(int i=0;i<6;i++){ rect(16,68+i*64,80,48,setup_tab==i?0x2563EB:0x1E293B); blit_pack(icons[i],40,76+i*64,32,32); if(clicked(16,68+i*64,80,48)) setup_tab=i; }
-              rect(132,28,488,384,0x1E293B); border(132,28,488,384,0x38BDF8);
+              rect(0,0,640,480,0x0F172A); rect(0,0,120,480,0x111827); blit_pack(0,36,12,48,48);
+              const char* tabs[5]={"LANG","USER","PASS","NET","INST"};
+              for(int i=0;i<5;i++){ rect(14,72+i*68,92,48,setup_tab==i?0x2563EB:0x1E293B); text(44,93,tabs[i],0xFFFFFF); if(clicked(14,72+i*68,92,48)) setup_tab=i; }
+              rect(136,24,488,384,0x1E293B); border(136,24,488,384,0x38BDF8);
               if(setup_tab==0){
-                  text(156,46,"LANGUAGE 24",0x38BDF8);
-                  for(int i=0;i<24;i++){ int bx=152+(i%6)*75, by=78+(i/6)*72; rect(bx,by,66,56,lang_sel==i?0x2563EB:0x0F172A); border(bx,by,66,56,lang_sel==i?0xFFFFFF:0x334155); text(bx+26,by+24,langs[i],0xFFFFFF); if(clicked(bx,by,66,56)) lang_sel=i; }
-              } else if(setup_tab==1){ blit_pack(8,344,74,64,64); rect(196,174,364,48,0x0F172A); border(196,174,364,48,0x38BDF8); text(214,195,users[0].name,0xFFFFFF); }
-              else if(setup_tab==2){ blit_pack(5,344,74,64,64); rect(196,174,364,48,0x0F172A); border(196,174,364,48,0x4ADE80); text(214,195,users[0].pass,0xFFFFFF); }
-              else if(setup_tab==3){ for(int i=0;i<4;i++){ rect(184,72+i*62,388,48,wifi_sel==i?0x2563EB:0x0F172A); blit_pack(7,362,80+i*62,32,32); if(clicked(184,72+i*62,388,48)) wifi_sel=i; } }
-              else if(setup_tab==4){ for(int i=0;i<6;i++){ rect(184,54+i*52,388,42,save_dir_sel==i?0x2563EB:0x0F172A); blit_pack(1,362,59+i*52,32,32); if(clicked(184,54+i*52,388,42)) save_dir_sel=i; } }
-              else {
-                  rect(180,180,396,28,0x0F172A); rect(180,180,(396*install_pct)/100,28,0x22C55E);
+                  text(156,42,"LANGUAGE (24) & REGION",0x38BDF8);
+                  for(int i=0;i<24;i++){ int bx=152+(i%4)*116,by=64+(i/4)*46; rect(bx,by,108,38,lang_sel==i?0x2563EB:0x0F172A); border(bx,by,108,38,lang_sel==i?0xFFFFFF:0x334155); text(bx+8,by+16,lang_names[i],0xFFFFFF); if(clicked(bx,by,108,38)) lang_sel=i; }
+                  for(int i=0;i<8;i++){ int bx=152+(i%4)*116,by=348+(i/4)*28; rect(bx,by,108,24,country_sel==i?0x0284C7:0x111827); text(bx+8,by+9,countries[i].name,0xFFFFFF); if(clicked(bx,by,108,24)) country_sel=i; }
+              } else if(setup_tab==1){
+                  text(164,84,"USERNAME",0x38BDF8); rect(164,116,420,48,0x0F172A); border(164,116,420,48,0x38BDF8); text(180,136,user_name,0xFFFFFF);
+              } else if(setup_tab==2){
+                  text(164,84,"PASSWORD",0x38BDF8); rect(164,116,420,48,0x0F172A); border(164,116,420,48,0x4ADE80); text(180,136,user_pass,0xFFFFFF);
+                  rect(164,186,240,46,pass_enabled?0x16A34A:0x334155); text(184,205,pass_enabled?"PASSWORD: ON":"PASSWORD: OFF",0xFFFFFF); if(clicked(164,186,240,46)) pass_enabled=!pass_enabled;
+              } else if(setup_tab==3){
+                  rect(164,124,420,48,net_mode==1?0x2563EB:0x0F172A); text(180,144,"ETHERNET",0xFFFFFF); if(clicked(164,124,420,48)) net_mode=1;
+                  rect(164,184,420,48,net_mode==2?0x2563EB:0x0F172A); text(180,204,"WIFI",0xFFFFFF); if(clicked(164,184,420,48)) net_mode=2;
+                  rect(164,244,420,48,net_mode==0?0x2563EB:0x0F172A); text(180,264,"SKIP",0xFFFFFF); if(clicked(164,244,420,48)) net_mode=0;
+              } else {
+                  text(164,136,"INSTALLING TO ATA LBA1",0x38BDF8); rect(164,180,420,28,0x0F172A); rect(164,180,(420*install_pct)/100,28,0x22C55E);
                   if(install_pct<100){ install_pct+=10; delay(45000); }
-                  else { install_pct=0; splash_ticks=0; spin_frame=0; stage=STAGE_BOOT_MENU; }
+                  else { save_disk_state(); install_pct=splash_ticks=spin_frame=0; stage=STAGE_BOOT_MENU; }
               }
-              rect(490,426,130,38,0x2563EB); blit_pack(11,539,429,32,32);
-              if(clicked(490,426,130,38) && setup_tab<5) setup_tab++;
-              draw_cursor();
+              rect(492,424,132,38,0x2563EB); text(536,440,"NEXT",0xFFFFFF); if(clicked(492,424,132,38)&&setup_tab<4) setup_tab++;
           }
 
           static void draw_boot_menu(void){
-              rect(0,0,640,480,0x090D16); blit_pack(0,288,36,64,64);
-              text(290,108,"DYANO",0x38BDF8);
-              rect(170,140,300,56,0x2563EB); blit_pack(0,184,152,32,32); text(234,164,"DYANO OS",0xFFFFFF);
-              rect(170,214,300,56,0x1E293B); blit_pack(1,184,226,32,32); text(234,238,"OTHER OS",0xFFFFFF);
-              rect(170,288,300,56,0x7F1D1D); blit_pack(10,184,300,32,32); text(234,312,"POWER OFF",0xFFFFFF);
-              if(clicked(170,140,300,56)){ splash_ticks=0; spin_frame=0; stage=STAGE_SPLASH; }
-              if(clicked(170,214,300,56)){ setup_tab=0; stage=STAGE_SETUP; }
-              if(clicked(170,288,300,56)) __asm__ volatile("cli; hlt");
-              draw_cursor();
+              rect(0,0,640,480,0x090D16); blit_pack(0,288,36,64,64); text(290,108,"DYANO",0x38BDF8);
+              rect(170,144,300,54,0x2563EB); blit_pack(0,184,155,32,32); text(234,168,"DYANO OS",0xFFFFFF);
+              rect(170,214,300,54,0x1E293B); blit_pack(1,184,225,32,32); text(234,238,"SETUP",0xFFFFFF);
+              rect(170,284,300,54,0x7F1D1D); blit_pack(7,184,295,32,32); text(234,308,"POWER OFF",0xFFFFFF);
+              if(clicked(170,144,300,54)){ splash_ticks=spin_frame=0; stage=STAGE_SPLASH; }
+              if(clicked(170,214,300,54)){ setup_tab=0; stage=STAGE_SETUP; }
+              if(clicked(170,284,300,54)) __asm__ volatile("cli; hlt");
           }
 
           static void draw_splash(void){
-              rect(0,0,640,480,0x000000);
-              blit_pack(0,280,150,80,80);
-              draw_win11_spinner(320,300,22,spin_frame);
+              rect(0,0,640,480,0x000000); blit_pack(0,280,150,80,80); draw_win11_spinner(320,300,22,spin_frame);
               delay(45000); spin_frame=(spin_frame+1)%12; splash_ticks++;
-              if(splash_ticks>28) stage=STAGE_LOCK;
+              if(splash_ticks>28) stage=(!pass_enabled||user_pass[0]==0)?STAGE_DESKTOP:STAGE_LOCK;
           }
 
           static void draw_lock(void){
-              rect(0,0,640,480,0x0B132B); blit_pack(8,288,60,64,64);
-              text(286,136,users[0].name[0]?users[0].name:"USER",0x38BDF8);
+              rect(0,0,640,480,0x0B132B); blit_pack(8,288,56,64,64); text(286,132,user_name[0]?user_name:"USER",0x38BDF8);
               rect(190,164,260,42,0x1E293B); border(190,164,260,42,pass_err?0xEF4444:0x38BDF8); text(206,182,pass_buf,0xFFFFFF);
-              rect(270,224,100,42,0x2563EB); blit_pack(5,304,229,32,32);
-              if(clicked(270,224,100,42)){ pass_buf[pass_len]=0; if(users[0].pass[0]==0||str_eq(pass_buf,users[0].pass)){ pass_err=0; pass_len=0; pass_buf[0]=0; stage=STAGE_DESKTOP; } else { pass_err=1; pass_len=0; pass_buf[0]=0; } }
-              draw_cursor();
+              rect(270,224,100,42,0x2563EB); text(298,242,"UNLOCK",0xFFFFFF);
+              if(clicked(270,224,100,42)){ pass_buf[pass_len]=0; if(!pass_enabled||user_pass[0]==0||str_eq(pass_buf,user_pass)){ pass_err=pass_len=pass_buf[0]=0; stage=STAGE_DESKTOP; } else { pass_err=1; pass_len=pass_buf[0]=0; } }
+          }
+
+          static void draw_recovery(void){
+              rect(0,0,640,480,REC_BG); rect(0,0,640,44,REC_CARD);
+              text(18,18,"DYANO RECOVERY",0xFFFFFF); text(330,18,rec_status,0xBAE6FD);
+
+              if(rec_page==0){
+                  rect(24,68,286,72,REC_CARD); border(24,68,286,72,REC_BORDER); text(40,100,"DRIVERS & PCI",0xFFFFFF); if(clicked(24,68,286,72)) rec_page=1;
+                  rect(330,68,286,72,REC_CARD); border(330,68,286,72,REC_BORDER); text(346,100,"NETWORK / SKIP",0xFFFFFF); if(clicked(330,68,286,72)) rec_page=2;
+                  rect(24,154,286,72,REC_CARD); border(24,154,286,72,REC_BORDER); text(40,186,"AUTO FIX & DIAG",0xFFFFFF); if(clicked(24,154,286,72)) rec_page=3;
+                  rect(330,154,286,72,0x0C4A6E); border(330,154,286,72,REC_BORDER); text(346,186,"RECOVERY TERM",0xFFFFFF); if(clicked(330,154,286,72)) rec_page=4;
+                  rect(24,240,286,72,0x7F1D1D); border(24,240,286,72,0xFCA5A5); text(40,272,"FACTORY RESET",0xFFFFFF); if(clicked(24,240,286,72)){ rec_confirm_reset=1; rec_page=5; }
+                  rect(330,240,286,72,REC_CARD); border(330,240,286,72,REC_BORDER); text(346,272,"CONTINUE OS",0xFFFFFF); if(clicked(330,240,286,72)) stage=STAGE_DESKTOP;
+                  rect(24,404,592,46,0x0C4A6E); border(24,404,592,46,REC_BORDER); text(268,424,"SKIP TO MENU",0xFFFFFF); if(clicked(24,404,592,46)) stage=STAGE_BOOT_MENU;
+              } else if(rec_page==1){
+                  rect(24,90,592,46,REC_CARD); text(40,110,hw.found_ata?"ATA PIO: OK":"ATA PIO: NONE",0xFFFFFF);
+                  rect(24,146,592,46,REC_CARD); text(40,166,hw.found_rtl8139?"NIC: RTL8139":(hw.found_e1000?"NIC: E1000":"NIC: SKIP"),0xFFFFFF);
+                  rect(24,202,592,46,REC_CARD); text(40,222,hw.found_ac97?"AUDIO: AC97":"AUDIO: PC SPEAKER",0xFFFFFF);
+                  rect(24,258,592,46,REC_CARD); text(40,278,hw.found_ahci?"SATA: AHCI":"SATA: LEGACY",0xFFFFFF);
+                  rect(24,404,592,46,0x0C4A6E); text(296,424,"BACK",0xFFFFFF); if(clicked(24,404,592,46)) rec_page=0;
+              } else if(rec_page==2){
+                  rect(24,104,592,52,net_mode==1?0x0EA5E9:REC_CARD); text(40,126,"ETHERNET",0xFFFFFF); if(clicked(24,104,592,52)){ net_mode=1; str_copy(rec_status,"NET: ETHERNET"); }
+                  rect(24,168,592,52,net_mode==2?0x0EA5E9:REC_CARD); text(40,190,"WIFI",0xFFFFFF); if(clicked(24,168,592,52)){ net_mode=2; str_copy(rec_status,"NET: WIFI"); }
+                  rect(24,232,592,52,net_mode==0?0x0EA5E9:REC_CARD); text(40,254,"SKIP",0xFFFFFF); if(clicked(24,232,592,52)){ net_mode=0; str_copy(rec_status,"NET: SKIPPED"); rec_page=0; }
+                  rect(24,404,592,46,0x0C4A6E); text(296,424,"BACK",0xFFFFFF); if(clicked(24,404,592,46)) rec_page=0;
+              } else if(rec_page==3){
+                  rect(24,96,592,48,REC_CARD); text(40,116,"AUTO FIX: CLEAR LOCK ERR & RESCAN PCI",0xFFFFFF);
+                  if(clicked(24,96,592,48)){ pass_err=focus_field=0; pci_scan_devices(); pc_speaker_beep(740,90000); str_copy(rec_status,"AUTO FIX DONE"); }
+                  rect(24,156,592,48,REC_CARD); text(40,176,lba0_ok?"LBA0 DIAG: OK":"LBA0 DIAG: RUN CHECK",0xFFFFFF);
+                  if(clicked(24,156,592,48)) run_disk_diag();
+                  rect(24,216,592,48,REC_CARD); text(40,236,pass_enabled?"LOCK SCREEN: ON":"LOCK SCREEN: OFF",0xFFFFFF);
+                  if(clicked(24,216,592,48)) pass_enabled=!pass_enabled;
+                  rect(24,276,592,48,REC_CARD); text(40,296,"CYCLE REGION / TZ",0xFFFFFF);
+                  if(clicked(24,276,592,48)) country_sel=(country_sel+1)%8;
+                  rect(24,404,592,46,0x0C4A6E); text(296,424,"BACK",0xFFFFFF); if(clicked(24,404,592,46)) rec_page=0;
+              } else if(rec_page==4){
+                  rect(24,72,592,290,0x061A2B); border(24,72,592,290,REC_BORDER);
+                  text(40,96,rec_out,0x7DD3FC);
+                  rect(40,308,450,36,0x0C4A6E); text(54,322,rec_cmd,0xFFFFFF);
+                  rect(500,308,100,36,0x0284C7); text(534,322,"RUN",0xFFFFFF); if(clicked(500,308,100,36)) exec_rec_cmd();
+                  rect(24,404,592,46,0x0C4A6E); text(296,424,"BACK",0xFFFFFF); if(clicked(24,404,592,46)) rec_page=0;
+              } else {
+                  rect(48,110,544,190,0x450A0A); border(48,110,544,190,0xFCA5A5);
+                  text(72,138,"CONFIRM FACTORY RESET (ATA LBA 1-5)",0xFFFFFF);
+                  text(72,162,"ERASES USER, PASS, REGION AND FILES",0xFECACA);
+                  rect(72,228,230,50,0xDC2626); text(118,249,"WIPE & RESET",0xFFFFFF);
+                  if(clicked(72,228,230,50)&&rec_confirm_reset) factory_reset_disk();
+                  rect(338,228,230,50,0x0369A1); text(420,249,"CANCEL",0xFFFFFF);
+                  if(clicked(338,228,230,50)){ rec_confirm_reset=0; rec_page=0; }
+              }
           }
 
           static void draw_desktop(void){
-              rect(0,0,640,480,dark_theme?0x0F172A:0x1E3A8A);
-              rect(0,0,640,34,0x090D16); blit_pack(0,6,3,28,28);
-              rect(576,3,56,28,0x7F1D1D); blit_pack(10,590,3,28,28);
-              if(clicked(576,3,56,28)) stage=STAGE_BOOT_MENU;
-              rect(36,320,568,62,0x111827); border(36,320,568,62,0x38BDF8);
-              int dock_ids[9]={1,2,3,4,5,6,7,8,9};
-              for(int i=0;i<9;i++) blit_pack(dock_ids[i],46+i*62,327,48,48);
-              draw_cursor();
+              rect(0,0,640,480,0x0F172A);
+              rect(0,0,640,26,0x0B1220); blit_pack(0,6,2,22,22); text(34,10,"DYANO",0xFFFFFF); text(96,10,user_name,0x38BDF8);
+              int hh=0,mm=0,ss=0; read_rtc_time(&hh,&mm,&ss);
+              char clk[6]; clk[0]='0'+(hh/10); clk[1]='0'+(hh%10); clk[2]=':'; clk[3]='0'+(mm/10); clk[4]='0'+(mm%10); clk[5]=0;
+              text(304,10,clk,0xFFFFFF);
+              rect(450,4,76,18,0x0284C7); text(466,10,"REC",0xFFFFFF); if(clicked(450,4,76,18)){ rec_page=0; stage=STAGE_RECOVERY; }
+              rect(536,4,96,18,0x7F1D1D); text(558,10,"MENU",0xFFFFFF); if(clicked(536,4,96,18)) stage=STAGE_BOOT_MENU;
+
+              if(active_app>0){
+                  rect(36,38,568,364,0x1E293B); border(36,38,568,364,0x38BDF8);
+                  rect(36,38,568,28,0x090D16); blit_pack(active_app,42,40,24,24);
+                  rect(574,42,24,20,0xDC2626); text(583,49,"X",0xFFFFFF); if(clicked(574,42,24,20)){ active_app=0; focus_field=0; }
+                  if(active_app==1){
+                      rect(52,74,46,24,0x334155); text(66,83,"..",0xFFFFFF); if(clicked(52,74,46,24)) go_parent_dir();
+                      text(108,83,cur_dir,0x38BDF8);
+                      rect(310,72,130,26,focus_field==3?0x0F172A:0x111827); border(310,72,130,26,0x38BDF8); text(318,82,new_name_buf,0xFFFFFF); if(clicked(310,72,130,26)) focus_field=3;
+                      rect(446,72,62,26,0x2563EB); text(456,82,"+FILE",0xFFFFFF); if(clicked(446,72,62,26)) vfs_add(cur_dir,new_name_buf,"",0);
+                      rect(514,72,74,26,0x16A34A); text(524,82,"+DIR",0xFFFFFF); if(clicked(514,72,74,26)) vfs_add(cur_dir,new_name_buf,"",1);
+                      int row=0;
+                      for(int i=0;i<32;i++) if(vfs[i].used&&str_eq(vfs[i].dir,cur_dir)){
+                          int y=110+row*32; if(y>355) break;
+                          rect(52,y,468,26,vfs[i].is_dir?0x0F172A:0x111827);
+                          text(64,y+10,vfs[i].is_dir?"[DIR] ":"[TXT] ",vfs[i].is_dir?0xFACC15:0x38BDF8);
+                          text(104,y+10,vfs[i].name,0xFFFFFF);
+                          if(clicked(52,y,468,26)){
+                              if(vfs[i].is_dir) build_child_path(vfs[i].name,cur_dir);
+                              else { active_file_idx=i; str_copy(note_buf,vfs[i].content); note_len=0; while(note_buf[note_len]) note_len++; active_app=2; }
+                          }
+                          rect(526,y,62,26,0x7F1D1D); text(542,y+10,"DEL",0xFFFFFF); if(clicked(526,y,62,26)) vfs_delete(i);
+                          row++;
+                      }
+                  } else if(active_app==2){
+                      text(54,82,active_file_idx>=0?vfs[active_file_idx].name:"NOTE.TXT",0x38BDF8);
+                      rect(496,74,92,28,0x16A34A); text(524,85,"SAVE",0xFFFFFF);
+                      if(clicked(496,74,92,28)){ note_buf[note_len]=0; if(active_file_idx>=0) str_copy(vfs[active_file_idx].content,note_buf); else vfs_add(cur_dir,"NOTE.TXT",note_buf,0); save_disk_state(); }
+                      rect(54,112,534,274,0x0F172A); border(54,112,534,274,0x334155); text(68,128,note_buf,0xFFFFFF);
+                  } else if(active_app==3){
+                      draw_int(70,102,calc_entering_b?calc_b:(calc_res?calc_res:calc_a),0xFFFFFF);
+                      for(int i=0;i<10;i++){ int x=54+(i%5)*108,y=148+(i/5)*54; rect(x,y,98,44,0x334155); draw_int(x+44,y+19,i,0xFFFFFF); if(clicked(x,y,98,44)){ if(!calc_entering_b) calc_a=calc_a*10+i; else calc_b=calc_b*10+i; } }
+                      rect(54,268,100,40,0x2563EB); text(100,285,"+",0xFFFFFF); if(clicked(54,268,100,40)){ calc_op=1; calc_entering_b=1; }
+                      rect(162,268,100,40,0x2563EB); text(208,285,"-",0xFFFFFF); if(clicked(162,268,100,40)){ calc_op=2; calc_entering_b=1; }
+                      rect(270,268,100,40,0x2563EB); text(316,285,"*",0xFFFFFF); if(clicked(270,268,100,40)){ calc_op=3; calc_entering_b=1; }
+                      rect(378,268,100,40,0x16A34A); text(424,285,"=",0xFFFFFF); if(clicked(378,268,100,40)){ calc_res=(calc_op==2)?(calc_a-calc_b):(calc_op==3)?(calc_a*calc_b):(calc_a+calc_b); calc_a=calc_res; calc_b=calc_op=calc_entering_b=0; }
+                      rect(486,268,102,40,0x7F1D1D); text(528,285,"CLR",0xFFFFFF); if(clicked(486,268,102,40)) calc_a=calc_b=calc_res=calc_op=calc_entering_b=0;
+                  } else if(active_app==4){
+                      text(66,102,term_out,0x4ADE80); rect(54,306,440,34,0x0F172A); text(66,320,term_cmd,0xFFFFFF);
+                      rect(504,306,84,34,0x2563EB); text(530,320,"RUN",0xFFFFFF); if(clicked(504,306,84,34)) exec_term_cmd();
+                  } else if(active_app==5){
+                      rect(60,84,520,38,focus_field==1?0x0F172A:0x111827); border(60,84,520,38,0x38BDF8); text(76,99,"USER: ",0x38BDF8); text(124,99,user_name,0xFFFFFF); if(clicked(60,84,520,38)) focus_field=1;
+                      rect(60,132,520,38,focus_field==2?0x0F172A:0x111827); border(60,132,520,38,0x4ADE80); text(76,147,"PASS: ",0x4ADE80); text(124,147,user_pass,0xFFFFFF); if(clicked(60,132,520,38)) focus_field=2;
+                      rect(60,180,250,40,pass_enabled?0x16A34A:0x334155); text(76,197,pass_enabled?"LOCK: ON":"LOCK: OFF",0xFFFFFF); if(clicked(60,180,250,40)) pass_enabled=!pass_enabled;
+                      rect(330,180,250,40,0x0284C7); text(346,197,countries[country_sel].name,0xFFFFFF); if(clicked(330,180,250,40)) country_sel=(country_sel+1)%8;
+                      rect(60,234,250,40,0x2563EB); text(76,251,"SAVE ATA LBA1",0xFFFFFF); if(clicked(60,234,250,40)) save_disk_state();
+                      rect(330,234,250,40,0x334155); text(346,251,"LOCK SCREEN",0xFFFFFF); if(clicked(330,234,250,40)){ active_app=0; focus_field=0; stage=STAGE_LOCK; }
+                  }
+              }
+
+              rect(142,414,356,56,0x111827); border(142,414,356,56,0x38BDF8);
+              int dock[4]={1,2,3,4};
+              for(int i=0;i<4;i++){ int id=dock[i],x=156+i*62; blit_pack(id,x+2,422,40,40); if(clicked(x-2,418,48,48)){ all_menu_open=0; active_app=(active_app==id)?0:id; } }
+              rect(404,418,82,48,all_menu_open?0x2563EB:0x1E293B); blit_pack(6,408,422,36,40); text(446,439,"ALL",0xFFFFFF); if(clicked(404,418,82,48)) all_menu_open=!all_menu_open;
+              if(all_menu_open){
+                  rect(310,304,286,102,0x0F172A); border(310,304,286,102,0x38BDF8);
+                  rect(322,320,126,66,0x1E293B); blit_pack(5,330,330,44,44); text(382,350,"SETUP",0xFFFFFF); if(clicked(322,320,126,66)){ active_app=5; all_menu_open=0; }
+                  rect(458,320,126,66,0x1E293B); blit_pack(9,466,330,44,44); text(518,350,"APPS",0xFFFFFF); if(clicked(458,320,126,66)){ vfs_add("/data/apps","CUSTOM.APP","USER APP",0); active_app=1; str_copy(cur_dir,"/data/apps"); all_menu_open=0; }
+              }
           }
 
-          static uint32_t map_color(uint32_t c){
-              uint8_t r=(c>>16)&0xFF, g=(c>>8)&0xFF, b=c&0xFF;
-              uint32_t rm=(1U<<r_mask)-1, gm=(1U<<g_mask)-1, bm=(1U<<b_mask)-1;
-              return ((((uint32_t)r*(rm+1))>>8)<<r_pos) | ((((uint32_t)g*(gm+1))>>8)<<g_pos) | ((((uint32_t)b*(bm+1))>>8)<<b_pos);
-          }
-
-          static void present(void){
-              if(!fb_ready || !fb_phys) return;
-              uint32_t cw=fb_w<640?fb_w:640, ch=fb_h<480?fb_h:480;
-              for(uint32_t y=0;y<ch;y++){ uint8_t* dst=fb_phys+y*fb_pitch;
-                  for(uint32_t x=0;x<cw;x++){ uint32_t c=backbuf[y*640+x]; if(prevbuf[y*640+x]==c) continue; prevbuf[y*640+x]=c;
-                      uint32_t m=map_color(c);
-                      if(fb_bpp==32) ((uint32_t*)dst)[x]=m;
-                      else if(fb_bpp==24){ dst[x*3]=m&0xFF; dst[x*3+1]=(m>>8)&0xFF; dst[x*3+2]=(m>>16)&0xFF; }
-                      else if(fb_bpp==16) ((uint16_t*)dst)[x]=(uint16_t)m; } }
-          }
+          static uint32_t map_color(uint32_t c){ uint8_t r=(c>>16)&0xFF,g=(c>>8)&0xFF,b=c&0xFF; uint32_t rm=(1U<<r_mask)-1,gm=(1U<<g_mask)-1,bm=(1U<<b_mask)-1; return ((((uint32_t)r*(rm+1))>>8)<<r_pos)|((((uint32_t)g*(gm+1))>>8)<<g_pos)|((((uint32_t)b*(bm+1))>>8)<<b_pos); }
+          static void present(void){ if(!fb_ready||!fb_phys) return; uint32_t cw=fb_w<640?fb_w:640,ch=fb_h<480?fb_h:480; for(uint32_t y=0;y<ch;y++){ uint8_t* dst=fb_phys+y*fb_pitch; for(uint32_t x=0;x<cw;x++){ uint32_t c=backbuf[y*640+x]; if(prevbuf[y*640+x]==c) continue; prevbuf[y*640+x]=c; uint32_t m=map_color(c); if(fb_bpp==32)((uint32_t*)dst)[x]=m; else if(fb_bpp==24){dst[x*3]=m&0xFF;dst[x*3+1]=(m>>8)&0xFF;dst[x*3+2]=(m>>16)&0xFF;} else if(fb_bpp==16)((uint16_t*)dst)[x]=(uint16_t)m; } } }
 
           void kernel_main(uint32_t magic, multiboot_info_t* mbi){
-              (void)magic; str_eq_init();
-              if(mbi && (mbi->flags&(1<<12)) && mbi->framebuffer_addr){
-                  fb_phys=(uint8_t*)(uintptr_t)mbi->framebuffer_addr;
-                  fb_w=mbi->framebuffer_width?mbi->framebuffer_width:640;
-                  fb_h=mbi->framebuffer_height?mbi->framebuffer_height:480;
-                  fb_pitch=mbi->framebuffer_pitch?mbi->framebuffer_pitch:fb_w*4;
-                  fb_bpp=mbi->framebuffer_bpp?mbi->framebuffer_bpp:32;
+              (void)magic;
+              if(mbi&&(mbi->flags&(1<<12))&&mbi->framebuffer_addr){
+                  fb_phys=(uint8_t*)(uintptr_t)mbi->framebuffer_addr; fb_w=mbi->framebuffer_width?mbi->framebuffer_width:640; fb_h=mbi->framebuffer_height?mbi->framebuffer_height:480;
+                  fb_pitch=mbi->framebuffer_pitch?mbi->framebuffer_pitch:fb_w*4; fb_bpp=mbi->framebuffer_bpp?mbi->framebuffer_bpp:32;
                   if(mbi->red_mask){ r_pos=mbi->red_pos; r_mask=mbi->red_mask; g_pos=mbi->green_pos; g_mask=mbi->green_mask; b_pos=mbi->blue_pos; b_mask=mbi->blue_mask; }
                   fb_ready=1;
               }
               for(int i=0;i<640*480;i++) prevbuf[i]=0x12345678;
-              mouse_init();
+              init_vfs(); pci_scan_devices(); mouse_init(); load_disk_state();
               while(1){
-                  poll_input();
+                  restore_cursor_bg(); poll_input();
                   if(stage==STAGE_SETUP) draw_setup();
                   else if(stage==STAGE_BOOT_MENU) draw_boot_menu();
                   else if(stage==STAGE_SPLASH) draw_splash();
                   else if(stage==STAGE_LOCK) draw_lock();
+                  else if(stage==STAGE_RECOVERY) draw_recovery();
                   else draw_desktop();
-                  present(); delay(5000);
+                  draw_cursor_layer(); present(); delay(5000);
               }
           }
           EOF
 
-      - name: Build ISO (Direct to Setup)
+      - name: Build ISO
         run: |
           nasm -f elf32 src/boot.asm -o src/boot.o
           gcc -m32 -ffreestanding -O2 -w -c src/kernel.c -o src/kernel.o
           ld -m elf_i386 -T src/linker.ld src/boot.o src/kernel.o -o iso/boot/dyano.bin
-
           cat <<'EOF' > iso/boot/grub/grub.cfg
           set default=0
           set timeout=0
@@ -475,13 +729,8 @@ jobs:
           insmod vbe
           insmod vga
           set gfxpayload=640x480x32,auto
-
-          menuentry "Dyano OS" {
-              multiboot /boot/dyano.bin
-              boot
-          }
+          menuentry "Dyano OS" { multiboot /boot/dyano.bin; boot }
           EOF
-
           grub-mkrescue -o dyano-os.iso iso
           ls -lh dyano-os.iso
 
