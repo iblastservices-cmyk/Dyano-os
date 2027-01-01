@@ -1,4 +1,4 @@
-name: Build Dyano OS Full ISO (Zero Compile Errors)
+name: Build Dyano OS
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build_os:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -20,15 +20,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm gcc gcc-multilib binutils xorriso grub-pc-bin mtools python3 python3-pil
 
-      - name: Prepare assets/ico.png header and filesystem tree
+      - name: Verify assets/ico.png and prepare directories
         run: |
-          mkdir -p src assets iso/boot/grub iso/system/app iso/data/apps iso/storage/home
+          mkdir -p src assets iso/boot/grub iso/system/app iso/data/apps iso/storage/home dist
           python3 - <<'PYEOF'
           import os
           from PIL import Image
           src_path = "assets/ico.png"
           if not os.path.exists(src_path):
-              raise SystemExit("ERROR: Missing assets/ico.png; no generated fallback allowed.")
+              raise SystemExit("ERROR: Missing assets/ico.png; generation is disabled.")
           im = Image.open(src_path).convert("RGBA").resize((32, 32), Image.LANCZOS)
           px = list(im.getdata())
           with open("src/ico_logo.h", "w") as f:
@@ -37,22 +37,6 @@ jobs:
               f.write(",".join(f"0x{(a<<24|(r<<16)|(g<<8)|b):08X}U" for r,g,b,a in px))
               f.write("};\n#endif\n")
           PYEOF
-
-          cat <<'EOF' > iso/storage/home/PAGE.HTM
-          <html><head><title>DYANO</title></head><body><h1>HELLO DYANO</h1><p>LEGACY HTML</p></body></html>
-          EOF
-          cat <<'EOF' > iso/storage/home/STYLE.CSS
-          body { background: #0f172a; color: #38bdf8; font-family: sans-serif; }
-          EOF
-          cat <<'EOF' > iso/storage/home/APP.JS
-          function init(){ console.log("DYANO JS READY"); }
-          EOF
-          cat <<'EOF' > iso/data/apps/HELLO.DY
-          DYPKG=1
-          NAME=HELLO_WORLD
-          VER=1.0
-          ENTRY=MAIN
-          EOF
 
       - name: Linker and Multiboot boot
         run: |
@@ -92,21 +76,17 @@ jobs:
           .hang: cli; hlt; jmp .hang
           EOF
 
-      - name: Write Dyano OS kernel
+      - name: Write Dyano OS 1.0 kernel
         run: |
           cat <<'EOF' > src/kernel.c
           #include <stdint.h>
           #include "ico_logo.h"
 
-          #define ATA_DATA       0x1F0
-          #define ATA_SEC_CNT    0x1F2
-          #define ATA_LBA_LO     0x1F3
-          #define ATA_LBA_MID    0x1F4
-          #define ATA_LBA_HI     0x1F5
-          #define ATA_DRIVE_HEAD 0x1F6
-          #define ATA_CMD_STATUS 0x1F7
-          #define PCI_ADDR       0xCF8
-          #define PCI_DATA       0xCFC
+          #define DISK_DATA       0x1F0
+          #define DISK_SEC_CNT    0x1F2
+          #define DISK_SEC_NUM    0x1F3
+          #define DISK_DRIVE      0x1F6
+          #define DISK_CMD_STATUS 0x1F7
 
           typedef struct {
               uint32_t flags, mem_l, mem_u, boot_dev, cmd, mods_c, mods_a, syms[4];
@@ -117,51 +97,37 @@ jobs:
               uint8_t  fb_bpp, fb_type, res, r_pos, r_mask, g_pos, g_mask, b_pos, b_mask;
           } __attribute__((packed)) mbi_t;
 
-          typedef struct { const char* name; int tz_h; int tz_m; } country_t;
-          typedef struct { char name[24]; char dir[24]; char body[192]; int is_dir; int used; } fs_node_t;
+          typedef struct { char name[24]; char dir[32]; char body[160]; int is_dir; int used; } fs_node_t;
+          typedef struct { char name[24]; int running; uint32_t mem_kb; int installed; int used; } app_proc_t;
 
-          static const char* langs[24] = {
-              "English","Arabic","French","Spanish","German","Italian","Portuguese","Russian",
-              "Turkish","Chinese","Japanese","Korean","Hindi","Indonesian","Dutch","Polish",
-              "Swedish","Norwegian","Danish","Finnish","Greek","Czech","Romanian","Ukrainian"
-          };
-          static const country_t countries[8] = {
-              {"EGYPT",2,0},{"SAUDI",3,0},{"UAE",4,0},{"UK",0,0},
-              {"GERMANY",1,0},{"TURKEY",3,0},{"INDIA",5,30},{"JAPAN",9,0}
-          };
+          static uint8_t* fb_bytes = 0;
+          static uint32_t fb_pitch = 640 * 4, fb_w = 640, fb_h = 480;
+          static uint8_t fb_bpp = 32, r_pos = 16, g_pos = 8, b_pos = 0;
+          static int mx = 320, my = 240, prev_mx = -1, prev_my = -1, btn = 0, pbtn = 0;
 
-          static uint32_t* fb = 0;
-          static uint32_t fb_pitch_px = 640;
-          static int mx = 320, my = 240, btn = 0, pbtn = 0;
-          static int mode = 0; // 0=OS, 1=RECOVERY, 2=MENU
-          static int lang_sel = 1, country_sel = 0, dst_on = 0, sound_on = 1, pass_on = 1, locked = 0;
-          static int active_app = 0, all_open = 0, files_tab = 0, disk_ok = 0;
-          static int has_rtl8139 = 0, has_e1000 = 0, has_ata = 0;
-          static int kb_shift = 0, kb_caps = 0, kb_e0 = 0;
-          static int calc_val = 0;
+          /* stage: 0=SPLASH, 1=SETUP(once), 2=OS, 3=RECOVERY */
+          static int stage = 0, splash_ticks = 0, setup_done = 0, locked = 0, lock_err = 0;
+          static int pass_on = 1, sound_on = 1, wifi_on = 1, bt_on = 0, airplane_on = 0;
+          static int active_app = -1, launcher_open = 0, picker_open = 0, files_tab = 0, browser_open_req = 0;
+          static int has_disk = 0, kb_shift = 0, kb_caps = 0, kb_e0 = 0, calc_val = 0;
 
-          static char user_name[16] = "HAZEM", user_pass[16] = "1234", lock_in[16] = "";
-          static char cur_dir[24] = "/storage/home";
-          static fs_node_t fs[32];
-          static char note_buf[192] = "READY";
-          static char viewer_title[32] = "";
-          static char viewer_kind[16] = "";
-          static char viewer_buf[220] = "";
-          static int viewer_open = 0;
-          static char pkg_name[24] = "HELLO.DY";
-          static char pkg_status[48] = "WAITING FOR .DY PACKAGE";
-          static char term_cmd[32] = "", term_log[64] = "CMDS: LS HW PKG HTTP CLEAR";
-          static char http_host[32] = "192.168.1.1";
-          static char http_res[192] = "<a href=\"PAGE.HTM\">PAGE.HTM</a> <a href=\"APP.JS\">APP.JS</a> <a href=\"STYLE.CSS\">STYLE.CSS</a> <a href=\"HELLO.DY\">HELLO.DY</a>";
-          static char http_entries[6][24] = {"../","PAGE.HTM","STYLE.CSS","APP.JS","HELLO.DY","NOTES.TXT"};
-          static int http_entry_count = 6;
+          static const char admin_user[16] = "ADMINISTRATION";
+          static char admin_pass[16] = "1234", lock_in[16] = "";
+          static char cur_dir[32] = "/Storage/Home";
+          static char new_name[24] = "NEW_ITEM";
+          static char selected_pkg[24] = "";
+          static char pkg_msg[64] = "SELECT A .DY FILE TO INSTALL";
+          static char note_buf[160] = "DYANO OS 1.0 WORKSPACE";
+          static char router_url[32] = "http://192.168.8.1";
+          static char term_cmd[32] = "", term_log[64] = "CMDS: HELP CLEAR";
+
+          static fs_node_t fs[48];
+          static app_proc_t apps[16];
 
           static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r; }
           static inline void outb(uint16_t p,uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
           static inline uint16_t inw(uint16_t p){ uint16_t r; __asm__ volatile("inw %1,%0":"=a"(r):"Nd"(p)); return r; }
           static inline void outw(uint16_t p,uint16_t v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
-          static inline uint32_t inl(uint16_t p){ uint32_t r; __asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p)); return r; }
-          static inline void outl(uint16_t p,uint32_t v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
           static void spin_delay(volatile uint32_t n){ while(n--){} }
 
           static int str_eq(const char* a,const char* b){ int i=0; while(a[i]&&b[i]){ if(a[i]!=b[i]) return 0; i++; } return a[i]==b[i]; }
@@ -172,124 +138,79 @@ jobs:
               for(int i=0;i<lf;i++){ char a=s[ls-lf+i],b=suf[i]; if(a>='a'&&a<='z')a-=32; if(b>='a'&&b<='z')b-=32; if(a!=b) return 0; }
               return 1;
           }
-
-          static void beep(uint16_t hz,uint32_t dur){
-              if(!sound_on||!hz) return;
-              uint16_t div=(uint16_t)(1193180U/hz);
-              outb(0x43,0xB6); outb(0x42,div&0xFF); outb(0x42,(div>>8)&0xFF);
-              uint8_t t=inb(0x61); if((t&3)!=3) outb(0x61,t|3);
-              spin_delay(dur); outb(0x61,inb(0x61)&~3);
-          }
-          static void hardware_reboot(void){ outb(0x64,0xFE); spin_delay(20000); __asm__ volatile("cli; hlt"); }
-
-          static uint8_t cmos(uint8_t r){ outb(0x70,r); return inb(0x71); }
-          static uint8_t bcd(uint8_t v){ return (v&15)+((v>>4)*10); }
-          static void rtc_now(int* hh,int* mm){
-              int g=0; while((cmos(0x0A)&0x80)&&g++<10000){}
-              int h=bcd(cmos(0x04)), m=bcd(cmos(0x02));
-              int tot=h*60+m+countries[country_sel%8].tz_h*60+countries[country_sel%8].tz_m+(dst_on?60:0);
-              while(tot<0) tot+=1440;
-              while(tot>=1440) tot-=1440;
-              *hh=tot/60; *mm=tot%60;
-          }
-
-          static uint32_t pci_read(uint8_t b,uint8_t s,uint8_t f,uint8_t off){
-              outl(PCI_ADDR,(1U<<31)|((uint32_t)b<<16)|((uint32_t)s<<11)|((uint32_t)f<<8)|(off&0xFC));
-              return inl(PCI_DATA);
-          }
-          static void probe_hw(void){
-              has_ata=(inb(ATA_CMD_STATUS)!=0xFF);
-              for(uint8_t b=0;b<2;b++) for(uint8_t s=0;s<32;s++){
-                  uint32_t id=pci_read(b,s,0,0); if(id==0xFFFFFFFF) continue;
-                  uint16_t v=id&0xFFFF, d=(id>>16)&0xFFFF;
-                  if(v==0x10EC&&d==0x8139) has_rtl8139=1;
-                  if(v==0x8086&&(d==0x100E||d==0x10D3)) has_e1000=1;
-              }
-          }
+          static void reboot_hw(void){ outb(0x64,0xFE); spin_delay(20000); __asm__ volatile("cli; hlt"); }
 
           static void fs_add(const char* dir,const char* name,const char* body,int is_dir){
-              for(int i=0;i<32;i++) if(fs[i].used&&str_eq(fs[i].dir,dir)&&str_eq(fs[i].name,name)){ if(!is_dir) str_cp(fs[i].body,body); return; }
-              for(int i=0;i<32;i++) if(!fs[i].used){ fs[i].used=1; fs[i].is_dir=is_dir; str_cp(fs[i].dir,dir); str_cp(fs[i].name,name); str_cp(fs[i].body,body); return; }
+              for(int i=0;i<48;i++) if(fs[i].used&&str_eq(fs[i].dir,dir)&&str_eq(fs[i].name,name)){ if(!is_dir) str_cp(fs[i].body,body); return; }
+              for(int i=0;i<48;i++) if(!fs[i].used){ fs[i].used=1; fs[i].is_dir=is_dir; str_cp(fs[i].dir,dir); str_cp(fs[i].name,name); str_cp(fs[i].body,body); return; }
           }
-          static void init_fs(void){
-              fs_add("/","system","",1); fs_add("/","data","",1); fs_add("/","storage","",1);
-              fs_add("/system","app","",1); fs_add("/data","apps","",1); fs_add("/storage","home","",1);
-              fs_add("/system/app","PKG.CFG","SYS=/system/app USER=/data/apps",0);
-              fs_add("/storage/home","NOTES.TXT","HELLO DYANO OS",0);
-              fs_add("/storage/home","PAGE.HTM","<html><title>DYANO</title><body><h1>HELLO DYANO</h1><p>LEGACY HTML</p></body></html>",0);
-              fs_add("/storage/home","STYLE.CSS","body{color:#38bdf8;background:#0f172a;}",0);
-              fs_add("/storage/home","APP.JS","function run(){console.log(\"DYANO JS\");}",0);
-              fs_add("/data/apps","HELLO.DY","DYPKG=1 NAME=HELLO_DY ENTRY=MAIN",0);
+          static void app_reg(int idx,const char* name,uint32_t mem_kb,int installed){
+              apps[idx].used=1; str_cp(apps[idx].name,name); apps[idx].mem_kb=mem_kb; apps[idx].installed=installed; apps[idx].running=0;
           }
-
-          static int ata_write_lba1(void){
-              if(!has_ata) return 0;
-              uint8_t sec[512]; for(int i=0;i<512;i++) sec[i]=0;
-              sec[0]='D'; sec[1]='Y'; sec[2]='N'; sec[3]='O';
-              sec[4]=(uint8_t)(lang_sel%24); sec[5]=(uint8_t)(country_sel%8); sec[6]=(uint8_t)dst_on; sec[7]=(uint8_t)pass_on;
-              for(int i=0;i<15&&user_name[i];i++) sec[16+i]=(uint8_t)user_name[i];
-              for(int i=0;i<15&&user_pass[i];i++) sec[32+i]=(uint8_t)user_pass[i];
-              uint32_t t=100000; while(t--&&(inb(ATA_CMD_STATUS)&0x80)){}
-              outb(ATA_DRIVE_HEAD,0xE0); outb(ATA_SEC_CNT,1);
-              outb(ATA_LBA_LO,1); outb(ATA_LBA_MID,0); outb(ATA_LBA_HI,0);
-              outb(ATA_CMD_STATUS,0x30);
-              t=100000; while(t--&&!(inb(ATA_CMD_STATUS)&0x08)){ if(inb(ATA_CMD_STATUS)&0x01) return 0; }
-              for(int i=0;i<256;i++){ uint16_t w=(uint16_t)sec[i*2]|((uint16_t)sec[i*2+1]<<8); outw(ATA_DATA,w); }
-              outb(ATA_CMD_STATUS,0xE7); disk_ok=1; return 1;
+          static void app_open(int idx){
+              if(idx<0||idx>=16||!apps[idx].used) return;
+              apps[idx].running=1; active_app=idx; launcher_open=0;
+          }
+          static void app_stop(int idx){
+              if(idx<0||idx>=16||!apps[idx].used) return;
+              apps[idx].running=0; if(active_app==idx) active_app=-1;
           }
 
-          static void render_doc_content(const char* name,const char* raw){
-              str_cp(viewer_title,name);
-              int j=0, in_tag=0;
-              if(ends_ci(name,".HTM")||ends_ci(name,".HTML")){
-                  str_cp(viewer_kind,"HTML VIEW");
-                  for(int i=0;raw[i]&&j<210;i++){
-                      if(raw[i]=='<'){ in_tag=1; continue; }
-                      if(raw[i]=='>'){ in_tag=0; viewer_buf[j++]=' '; continue; }
-                      if(!in_tag && raw[i]!='\n' && raw[i]!='\r') viewer_buf[j++]=raw[i];
-                  }
-              } else if(ends_ci(name,".CSS")){
-                  str_cp(viewer_kind,"CSS RULES");
-                  for(int i=0;raw[i]&&j<210;i++) if(raw[i]!='\n'&&raw[i]!='\r') viewer_buf[j++]=raw[i];
-              } else if(ends_ci(name,".JS")){
-                  str_cp(viewer_kind,"JS SOURCE");
-                  for(int i=0;raw[i]&&j<210;i++) viewer_buf[j++]=(raw[i]=='\n'||raw[i]=='\r')?' ':raw[i];
-              } else if(ends_ci(name,".DY")){
-                  str_cp(viewer_kind,"DY PACKAGE");
-                  str_cp(pkg_name,name);
-                  for(int i=0;raw[i]&&j<210;i++) viewer_buf[j++]=raw[i];
-              } else {
-                  str_cp(viewer_kind,"TEXT FILE");
-                  for(int i=0;raw[i]&&j<210;i++) viewer_buf[j++]=raw[i];
+          static void init_system(void){
+              fs_add("/","System","",1); fs_add("/","Apps","",1); fs_add("/","Storage","",1);
+              fs_add("/Storage","Home","",1);
+              fs_add("/Storage/Home","DEMO.DY","DYPKG=1\nNAME=DEMO_APP\n",0);
+              fs_add("/Storage/Home","WELCOME.TXT","WELCOME TO DYANO OS 1.0",0);
+
+              app_reg(0,"Files",256,0);
+              app_reg(1,"Notes",192,0);
+              app_reg(2,"Calculator",128,0);
+              app_reg(3,"Terminal",320,0);
+              app_reg(4,"Settings",224,0);
+              app_reg(5,"Package Installer",384,0);
+              app_reg(6,"System Info",160,0);
+              app_reg(7,"Task Manager",208,0);
+              app_reg(8,"Browser",352,0);
+          }
+
+          static int disk_wait_bsy(void){ uint32_t t=100000; while(t--&&(inb(DISK_CMD_STATUS)&0x80)){} return (inb(DISK_CMD_STATUS)&0x80)==0; }
+          static int disk_wait_drq(void){ uint32_t t=100000; while(t--&&!(inb(DISK_CMD_STATUS)&0x08)){ if(inb(DISK_CMD_STATUS)&0x01) return 0; } return (inb(DISK_CMD_STATUS)&0x08)!=0; }
+          static int disk_load_config(void){
+              if(!has_disk||!disk_wait_bsy()) return 0;
+              uint8_t s[512];
+              outb(DISK_DRIVE,0xE0); outb(DISK_SEC_CNT,1); outb(DISK_SEC_NUM,1);
+              outb(DISK_CMD_STATUS,0x20); if(!disk_wait_drq()) return 0;
+              for(int i=0;i<256;i++){ uint16_t w=inw(DISK_DATA); s[i*2]=w&255; s[i*2+1]=w>>8; }
+              if(s[0]=='D'&&s[1]=='Y'&&s[2]=='1'&&s[3]=='0'&&s[8]==1){
+                  pass_on=s[7]?1:0;
+                  for(int i=0;i<15;i++) admin_pass[i]=(char)s[32+i]; admin_pass[15]=0;
+                  setup_done=1; return 1;
               }
-              viewer_buf[j]=0; viewer_open=1;
+              return 0;
+          }
+          static int disk_save_config(int done){
+              if(!has_disk||!disk_wait_bsy()) return 0;
+              uint8_t s[512]; for(int i=0;i<512;i++) s[i]=0;
+              s[0]='D'; s[1]='Y'; s[2]='1'; s[3]='0'; s[7]=pass_on?1:0; s[8]=done?1:0;
+              for(int i=0;i<15&&admin_pass[i];i++) s[32+i]=(uint8_t)admin_pass[i];
+              outb(DISK_DRIVE,0xE0); outb(DISK_SEC_CNT,1); outb(DISK_SEC_NUM,1);
+              outb(DISK_CMD_STATUS,0x30); if(!disk_wait_drq()) return 0;
+              for(int i=0;i<256;i++){ uint16_t w=(uint16_t)s[i*2]|((uint16_t)s[i*2+1]<<8); outw(DISK_DATA,w); }
+              outb(DISK_CMD_STATUS,0xE7); disk_wait_bsy();
+              setup_done=done?1:0; return 1;
           }
 
-          static void open_fs_node(int idx){
-              if(idx<0||idx>=32||!fs[idx].used) return;
-              if(fs[idx].is_dir){
-                  char next[24]; int k=0;
-                  for(int i=0;cur_dir[i]&&k<22;i++) next[k++]=cur_dir[i];
-                  if(!str_eq(cur_dir,"/")) next[k++]='/';
-                  for(int i=0;fs[idx].name[i]&&k<22;i++) next[k++]=fs[idx].name[i];
-                  next[k]=0; str_cp(cur_dir,next); return;
-              }
-              render_doc_content(fs[idx].name,fs[idx].body);
-              if(ends_ci(fs[idx].name,".DY")){ str_cp(pkg_status,"LOADED .DY READY TO INSTALL"); }
+          static uint32_t pack_color(uint32_t rgb){
+              uint32_t r=(rgb>>16)&0xFF, g=(rgb>>8)&0xFF, b=rgb&0xFF;
+              if(fb_bpp==16) return ((r>>3)<<11)|((g>>2)<<5)|(b>>3);
+              return (r<<r_pos)|(g<<g_pos)|(b<<b_pos);
           }
-
-          static void http_parse_index(const char* html){
-              http_entry_count=0; str_cp(http_entries[http_entry_count++],"../");
-              for(int i=0;html[i]&&http_entry_count<6;i++){
-                  if((html[i]=='h'||html[i]=='H')&&html[i+1]=='r'&&html[i+2]=='e'&&html[i+3]=='f'&&html[i+4]=='='){
-                      i+=5; if(html[i]=='"'||html[i]=='\'') i++;
-                      int k=0; while(html[i]&&html[i]!='"'&&html[i]!='\''&&html[i]!='>'&&k<22) http_entries[http_entry_count][k++]=html[i++];
-                      http_entries[http_entry_count][k]=0; if(k>0) http_entry_count++;
-                  }
-              }
+          static void px(int x,int y,uint32_t rgb){
+              if(!fb_bytes||x<0||y<0||(uint32_t)x>=fb_w||(uint32_t)y>=fb_h) return;
+              uint32_t c=pack_color(rgb);
+              if(fb_bpp==16){ *(uint16_t*)(fb_bytes+(uint32_t)y*fb_pitch+(uint32_t)x*2)=(uint16_t)c; }
+              else { *(uint32_t*)(fb_bytes+(uint32_t)y*fb_pitch+(uint32_t)x*4)=c; }
           }
-
-          static void px(int x,int y,uint32_t c){ if(fb&&x>=0&&y>=0&&x<640&&y<480) fb[y*fb_pitch_px+x]=c; }
           static void rect(int x,int y,int w,int h,uint32_t c){ for(int j=y;j<y+h;j++) for(int i=x;i<x+w;i++) px(i,j,c); }
           static void border(int x,int y,int w,int h,uint32_t c){ rect(x,y,w,1,c); rect(x,y+h-1,w,1,c); rect(x,y,1,h,c); rect(x+w-1,y,1,h,c); }
           static int ui_clicked(int x,int y,int w,int h){ return btn&&!pbtn&&mx>=x&&mx<=x+w&&my>=y&&my<=y+h; }
@@ -320,6 +241,7 @@ jobs:
                   case 'Y':{static uint8_t g[7]={17,17,10,4,4,4,4};return g[r];} case 'Z':{static uint8_t g[7]={31,1,2,4,8,16,31};return g[r];}
                   case ':':{static uint8_t g[7]={0,4,4,0,4,4,0};return g[r];} case '.':{static uint8_t g[7]={0,0,0,0,0,12,12};return g[r];}
                   case '/':{static uint8_t g[7]={1,2,2,4,8,8,16};return g[r];} case '-':{static uint8_t g[7]={0,0,0,31,0,0,0};return g[r];}
+                  case '_':{static uint8_t g[7]={0,0,0,0,0,0,31};return g[r];}
                   default: return 0;
               }
           }
@@ -332,191 +254,241 @@ jobs:
                   'A','S','D','F','G','H','J','K','L',';','\'','`',0,'\\',
                   'Z','X','C','V','B','N','M',',','.','/',0,0,0,' '
               };
-              char ch = map[sc & 0x7F];
-              if(ch>='A'&&ch<='Z' && !(kb_shift^kb_caps)) ch=(char)(ch+32);
+              char ch=map[sc&0x7F];
+              if(ch>='A'&&ch<='Z'&&!(kb_shift^kb_caps)) ch=(char)(ch+32);
               return ch;
           }
-          static void mouse_init(void){ outb(0x64,0xA8); outb(0x64,0x20); uint8_t st=inb(0x60)|2; outb(0x64,0x60); outb(0x60,st); outb(0x64,0xD4); outb(0x60,0xF4); }
-
-          static void exec_term(void){
-              if(str_eq(term_cmd,"CLEAR")) str_cp(term_log,"");
-              else if(str_eq(term_cmd,"HW")) str_cp(term_log,has_rtl8139?"NIC: RTL8139":(has_e1000?"NIC: E1000":"NIC: NONE"));
-              else if(str_eq(term_cmd,"PKG")) str_cp(term_log,"PKG: .DY -> /data/apps");
-              else if(str_eq(term_cmd,"HTTP")) str_cp(term_log,has_rtl8139?"HTTP RAW READY":"NO NIC FOR HTTP");
-              else str_cp(term_log,"CMDS: LS HW PKG HTTP CLEAR");
-              term_cmd[0]=0;
+          static void mouse_init(void){
+              outb(0x64,0xA8); outb(0x64,0x20); uint8_t st=(inb(0x60)|2)&~0x20;
+              outb(0x64,0x60); outb(0x60,st); outb(0x64,0xD4); outb(0x60,0xF6);
+              outb(0x64,0xD4); outb(0x60,0xF4);
           }
-
           static void poll_io(void){
               pbtn=btn; static uint8_t c=0; static int8_t p[3]; int g=0;
-              while((inb(0x64)&1)&&g++<32){
+              while((inb(0x64)&1)&&g++<64){
                   uint8_t s=inb(0x64), d=inb(0x60);
                   if(s&0x20){
                       if(c==0&&!(d&0x08)) continue;
                       p[c++]=(int8_t)d;
-                      if(c==3){ c=0; btn=p[0]&1; mx+=p[1]; my-=p[2]; if(mx<0)mx=0; if(my<0)my=0; if(mx>632)mx=632; if(my>472)my=472; }
+                      if(c==3){ c=0; btn=p[0]&1; mx+=p[1]; my-=p[2]; if(mx<0)mx=0; if(my<0)my=0; if(mx>630)mx=630; if(my>470)my=470; }
                   } else {
                       if(d==0xE0){ kb_e0=1; continue; }
                       int rel=(d&0x80)!=0; uint8_t code=d&0x7F;
                       if(code==0x2A||code==0x36){ kb_shift=!rel; kb_e0=0; continue; }
                       if(code==0x3A&&!rel){ kb_caps=!kb_caps; kb_e0=0; continue; }
-                      kb_e0=0; if(rel) continue;
-                      if(mode==0&&locked){
+                      if(kb_e0){ kb_e0=0; if(!rel){ if(code==0x48)my-=12; if(code==0x50)my+=12; if(code==0x4B)mx-=12; if(code==0x4D)mx+=12; if(mx<0)mx=0; if(my<0)my=0; if(mx>630)mx=630; if(my>470)my=470; } continue; }
+                      if(rel) continue;
+                      if(stage==1){
+                          int l=0; while(admin_pass[l]) l++;
+                          if(code==0x0E&&l>0) admin_pass[l-1]=0;
+                          else if(code==0x1C){ disk_save_config(1); stage=2; locked=pass_on?1:0; }
+                          else { char ch=sc_char(code); if(ch&&l<14){ admin_pass[l]=ch; admin_pass[l+1]=0; } }
+                      } else if(stage==2&&locked){
                           int l=0; while(lock_in[l]) l++;
-                          if(code==0x0E&&l>0) lock_in[l-1]=0;
-                          else if(code==0x1C){ if(!pass_on||str_eq(lock_in,user_pass)) locked=0; lock_in[0]=0; }
-                          else { char ch=sc_char(code); if(ch&&l<14){ lock_in[l]=ch; lock_in[l+1]=0; } }
-                      } else if(mode==0&&active_app==2){
+                          if(code==0x0E&&l>0){ lock_in[l-1]=0; lock_err=0; }
+                          else if(code==0x1C){ if(!pass_on||str_eq(lock_in,admin_pass)){ locked=0; lock_err=0; } else { lock_err=1; lock_in[0]=0; } }
+                          else { char ch=sc_char(code); if(ch&&l<14){ lock_in[l]=ch; lock_in[l+1]=0; lock_err=0; } }
+                      } else if(stage==2&&active_app==0){
+                          int l=0; while(new_name[l]) l++;
+                          if(code==0x0E&&l>0) new_name[l-1]=0;
+                          else { char ch=sc_char(code); if(ch&&l<20){ new_name[l]=ch; new_name[l+1]=0; } }
+                      } else if(stage==2&&active_app==1){
                           int l=0; while(note_buf[l]) l++;
                           if(code==0x0E&&l>0) note_buf[l-1]=0;
-                          else { char ch=sc_char(code); if(ch&&l<180){ note_buf[l]=ch; note_buf[l+1]=0; } }
-                      } else if(mode==0&&active_app==4){
+                          else { char ch=sc_char(code); if(ch&&l<150){ note_buf[l]=ch; note_buf[l+1]=0; } }
+                      } else if(stage==2&&active_app==3){
                           int l=0; while(term_cmd[l]) l++;
                           if(code==0x0E&&l>0) term_cmd[l-1]=0;
-                          else if(code==0x1C) exec_term();
-                          else { char ch=sc_char(code); if(ch&&l<28){ term_cmd[l]=ch; term_cmd[l+1]=0; } }
-                      } else if(mode==0&&active_app==6){
-                          int l=0; while(pkg_name[l]) l++;
-                          if(code==0x0E&&l>0) pkg_name[l-1]=0;
-                          else { char ch=sc_char(code); if(ch&&l<20){ pkg_name[l]=ch; pkg_name[l+1]=0; } }
+                          else if(code==0x1C){
+                              if(str_eq(term_cmd,"CLEAR")) str_cp(term_log,"");
+                              else str_cp(term_log,"CMDS: CLEAR");
+                              term_cmd[0]=0;
+                          } else { char ch=sc_char(code); if(ch&&l<28){ term_cmd[l]=ch; term_cmd[l+1]=0; } }
                       }
                   }
               }
           }
 
+          static void install_selected_dy(void){
+              if(!selected_pkg[0]){ str_cp(pkg_msg,"NO .DY SELECTED"); return; }
+              int slot=-1;
+              for(int i=9;i<16;i++) if(!apps[i].used){ slot=i; break; }
+              if(slot<0){ str_cp(pkg_msg,"APP LIST FULL"); return; }
+              app_reg(slot,selected_pkg,256,1);
+              fs_add("/Apps",selected_pkg,"INSTALLED_DY_APP",0);
+              str_cp(pkg_msg,"INSTALLED AND ADDED TO ALL");
+          }
+
           void kernel_main(uint32_t magic,mbi_t* m){
-              uint32_t cmdline=(m&&(m->flags&4))?m->cmd:0; (void)magic;
-              if(cmdline){
-                  const char* s=(const char*)(uintptr_t)cmdline;
-                  for(int i=0;s[i]&&s[i+1];i++){
-                      if(s[i]=='r'&&s[i+1]=='e'){ mode=1; break; }
-                      if(s[i]=='m'&&s[i+1]=='e'){ mode=2; break; }
-                  }
+              (void)magic;
+              if(m&&(m->flags&(1<<12))&&m->fb_addr){
+                  fb_bytes=(uint8_t*)(uintptr_t)m->fb_addr;
+                  fb_pitch=m->fb_pitch?m->fb_pitch:640*4;
+                  fb_w=m->fb_w?m->fb_w:640; fb_h=m->fb_h?m->fb_h:480; fb_bpp=m->fb_bpp?m->fb_bpp:32;
+                  if(m->r_pos||m->g_pos||m->b_pos){ r_pos=m->r_pos; g_pos=m->g_pos; b_pos=m->b_pos; }
               }
-              if(m&&(m->flags&(1<<12))&&m->fb_addr){ fb=(uint32_t*)(uintptr_t)m->fb_addr; fb_pitch_px=m->fb_pitch/4; }
-              init_fs(); probe_hw(); mouse_init();
-              locked=pass_on?1:0;
-              beep(660,80000); beep(880,90000);
+              has_disk=(inb(DISK_CMD_STATUS)!=0xFF);
+              init_system(); mouse_init();
+              int has_saved=disk_load_config();
 
               while(1){
                   poll_io();
-                  int hh=0,mm=0; rtc_now(&hh,&mm);
-                  char rtc_clock_str[6];
-                  rtc_clock_str[0]='0'+(hh/10); rtc_clock_str[1]='0'+(hh%10);
-                  rtc_clock_str[2]=':'; rtc_clock_str[3]='0'+(mm/10); rtc_clock_str[4]='0'+(mm%10); rtc_clock_str[5]=0;
-
-                  if(mode==2){
-                      rect(0,0,640,480,0x090D16); blit_logo(288,40,64,64);
-                      txt(250,120,"DYANO BOOT MENU",0x38BDF8);
-                      rect(180,170,280,44,0x2563EB); txt(270,188,"DYANO OS",0xFFFFFF); if(ui_clicked(180,170,280,44)){ mode=0; active_app=0; }
-                      rect(180,226,280,44,0x0284C7); txt(258,244,"RECOVERY MODE",0xFFFFFF); if(ui_clicked(180,226,280,44)) mode=1;
-                      rect(180,282,280,44,0x7F1D1D); txt(268,300,"REBOOT PC",0xFFFFFF); if(ui_clicked(180,282,280,44)) hardware_reboot();
-                  } else if(mode==1){
-                      rect(0,0,640,480,0x0284C7); rect(0,0,640,34,0x0369A1);
-                      blit_logo(8,5,24,24); txt(40,14,"DYANO RECOVERY",0xFFFFFF); txt(520,14,rtc_clock_str,0xBAE6FD);
-                      rect(20,56,190,38,0x0369A1); txt(34,71,"REBOOT RECOVERY",0xFFFFFF); if(ui_clicked(20,56,190,38)) hardware_reboot();
-                      rect(220,56,190,38,0x7F1D1D); txt(242,71,"WIPE LBA1 CONFIG",0xFFFFFF);
-                      if(ui_clicked(220,56,190,38)&&has_ata){ outb(ATA_DRIVE_HEAD,0xE0); outb(ATA_SEC_CNT,1); outb(ATA_LBA_LO,1); outb(ATA_CMD_STATUS,0x30); for(int i=0;i<256;i++) outw(ATA_DATA,0); outb(ATA_CMD_STATUS,0xE7); }
-                      txt(24,130,has_ata?"ATA: PRESENT":"ATA: MISSING",0xFFFFFF);
-                      txt(24,154,has_rtl8139?"RTL8139: PRESENT":"RTL8139: ABSENT",0xFFFFFF);
-                      txt(24,178,has_e1000?"E1000: PRESENT":"E1000: ABSENT",0xFFFFFF);
+                  if(stage==0){
+                      rect(0,0,640,480,0x090D16);
+                      blit_logo(288,120,64,64);
+                      txt(254,204,"DYANO OS 1.0",0x38BDF8);
+                      txt(224,224,"STARTING COMPUTER...",0x94A3B8);
+                      int pct=(splash_ticks*100)/180; if(pct>100) pct=100;
+                      border(170,260,300,20,0x38BDF8);
+                      rect(173,263,(294*pct)/100,14,0x2563EB);
+                      splash_ticks++;
+                      if(splash_ticks>=180){ stage=has_saved?2:1; locked=has_saved&&pass_on?1:0; }
+                  } else if(stage==1){
+                      rect(0,0,640,480,0x0F172A); blit_logo(24,24,48,48);
+                      txt(86,44,"DYANO OS 1.0 SETUP (FIRST INSTALL)",0x38BDF8);
+                      txt(24,110,"ACCOUNT: ADMINISTRATION",0xFFFFFF);
+                      rect(24,136,440,36,0x1E293B); border(24,136,440,36,0x4ADE80); txt(38,150,admin_pass,0xFFFFFF);
+                      rect(24,412,260,42,0x16A34A); txt(58,428,"FINISH SETUP (ONCE)",0xFFFFFF);
+                      if(ui_clicked(24,412,260,42)){ disk_save_config(1); stage=2; locked=pass_on?1:0; }
+                  } else if(stage==3){
+                      rect(0,0,640,480,0x0284C7); blit_logo(20,18,36,36);
+                      txt(66,32,"DYANO OS 1.0 RECOVERY",0xFFFFFF);
+                      rect(20,90,280,40,0x7F1D1D); txt(38,106,"FORMAT SYSTEM (RUN SETUP)",0xFFFFFF);
+                      if(ui_clicked(20,90,280,40)){ disk_save_config(0); stage=1; }
+                      rect(320,90,240,40,0x0369A1); txt(376,106,"RESTART",0xFFFFFF);
+                      if(ui_clicked(320,90,240,40)) reboot_hw();
                   } else if(locked){
-                      rect(0,0,640,480,0x0B132B); blit_logo(288,54,64,64); txt(280,132,user_name,0x38BDF8);
-                      rect(190,168,260,38,0x1E293B); border(190,168,260,38,0x38BDF8); txt(206,184,lock_in,0xFFFFFF);
-                      rect(260,220,120,36,0x2563EB); txt(292,235,"UNLOCK",0xFFFFFF);
-                      if(ui_clicked(260,220,120,36)&&(!pass_on||str_eq(lock_in,user_pass))){ locked=0; lock_in[0]=0; }
+                      rect(0,0,640,480,0x0B132B); blit_logo(288,56,64,64);
+                      txt(238,136,admin_user,0x38BDF8);
+                      rect(190,172,260,38,0x1E293B); border(190,172,260,38,lock_err?0xEF4444:0x38BDF8); txt(206,188,lock_in,0xFFFFFF);
+                      rect(260,224,120,36,0x2563EB); txt(292,238,"UNLOCK",0xFFFFFF);
+                      if(ui_clicked(260,224,120,36)&&(!pass_on||str_eq(lock_in,admin_pass))){ locked=0; lock_in[0]=0; lock_err=0; }
                   } else {
                       rect(0,0,640,480,0x0F172A);
                       rect(0,0,640,28,0x0B1220); blit_logo(6,3,22,22);
-                      txt(34,11,user_name,0x38BDF8); txt(160,11,countries[country_sel%8].name,0xFFFFFF); txt(304,11,rtc_clock_str,0x4ADE80);
-                      rect(520,5,108,18,0x334155); txt(554,11,"LOCK",0xFFFFFF); if(ui_clicked(520,5,108,18)) locked=1;
+                      txt(34,11,admin_user,0x38BDF8);
+                      rect(460,5,80,18,0x0284C7); txt(472,11,"RECOVERY",0xFFFFFF); if(ui_clicked(460,5,80,18)) stage=3;
+                      rect(548,5,84,18,0x334155); txt(574,11,"LOCK",0xFFFFFF); if(ui_clicked(548,5,84,18)){ locked=1; lock_in[0]=0; }
 
-                      if(active_app>0){
-                          rect(36,40,568,358,0x1E293B); border(36,40,568,358,0x38BDF8);
-                          rect(574,44,24,20,0xDC2626); txt(583,51,"X",0xFFFFFF); if(ui_clicked(574,44,24,20)){ active_app=0; viewer_open=0; }
-                          if(active_app==1){
-                              txt(56,56,"FILES",0x38BDF8);
-                              rect(130,52,86,22,files_tab==0?0x2563EB:0x0F172A); txt(146,60,"LOCAL",0xFFFFFF); if(ui_clicked(130,52,86,22)) files_tab=0;
-                              rect(224,52,86,22,files_tab==1?0x2563EB:0x0F172A); txt(242,60,"HTTP",0xFFFFFF); if(ui_clicked(224,52,86,22)){ files_tab=1; http_parse_index(http_res); }
-                              if(viewer_open){
-                                  txt(56,88,viewer_kind,0x4ADE80); txt(170,88,viewer_title,0xFFFFFF);
-                                  rect(56,112,528,200,0x0F172A); txt(68,128,viewer_buf,0xFFFFFF);
-                                  rect(56,324,110,32,0x334155); txt(84,336,"BACK",0xFFFFFF); if(ui_clicked(56,324,110,32)) viewer_open=0;
-                                  if(ends_ci(viewer_title,".DY")){
-                                      rect(180,324,170,32,0x16A34A); txt(202,336,"INSTALL .DY",0xFFFFFF);
-                                      if(ui_clicked(180,324,170,32)){ fs_add("/data/apps",viewer_title,viewer_buf,0); str_cp(pkg_status,"INSTALLED .DY"); active_app=6; viewer_open=0; }
-                                  }
-                              } else if(files_tab==0){
-                                  txt(56,88,cur_dir,0x93C5FD);
+                      if(active_app>=0&&apps[active_app].used&&apps[active_app].running){
+                          rect(32,40,576,356,0x1E293B); border(32,40,576,356,0x38BDF8);
+                          txt(48,52,apps[active_app].name,0x38BDF8);
+                          rect(542,46,56,20,0xDC2626); txt(556,52,"CLOSE",0xFFFFFF); if(ui_clicked(542,46,56,20)) app_stop(active_app);
+
+                          if(active_app==0){ // Files (Windows style)
+                              rect(48,76,170,26,files_tab==0?0x2563EB:0x0F172A); txt(62,86,"Hard Disk",0xFFFFFF); if(ui_clicked(48,76,170,26)) files_tab=0;
+                              rect(226,76,170,26,files_tab==1?0x2563EB:0x0F172A); txt(242,86,"Storage",0xFFFFFF); if(ui_clicked(226,76,170,26)) files_tab=1;
+                              rect(404,76,184,26,files_tab==2?0x2563EB:0x0F172A); txt(414,86,"Network Storage",0xFFFFFF); if(ui_clicked(404,76,184,26)) files_tab=2;
+
+                              if(files_tab==0){
+                                  txt(48,116,has_disk?"Hard Disk: Connected":"Hard Disk: Not Found",0x4ADE80);
+                                  txt(48,142,"Saved Setup: Active",0xFFFFFF);
+                              } else if(files_tab==1){
+                                  rect(48,112,210,26,0x0F172A); txt(58,122,new_name,0xFFFFFF);
+                                  rect(266,112,136,26,0x2563EB); txt(282,122,"NEW FOLDER",0xFFFFFF); if(ui_clicked(266,112,136,26)) fs_add(cur_dir,new_name,"",1);
+                                  rect(410,112,136,26,0x16A34A); txt(432,122,"NEW FILE",0xFFFFFF); if(ui_clicked(410,112,136,26)) fs_add(cur_dir,new_name,"FILE",0);
                                   int r=0;
-                                  for(int i=0;i<32;i++) if(fs[i].used&&str_eq(fs[i].dir,cur_dir)){
-                                      int y=114+r*30; if(y>350) break;
-                                      rect(56,y,528,24,0x0F172A); txt(66,y+8,fs[i].name,0xFFFFFF);
-                                      if(ui_clicked(56,y,528,24)) open_fs_node(i);
+                                  for(int i=0;i<48;i++) if(fs[i].used&&str_eq(fs[i].dir,cur_dir)){
+                                      int y=148+r*24; if(y>364) break;
+                                      rect(48,y,540,20,0x0F172A);
+                                      txt(58,y+6,fs[i].is_dir?"[DIR] ":"[FILE] ",fs[i].is_dir?0xFDE047:0xE2E8F0);
+                                      txt(106,y+6,fs[i].name,0xFFFFFF);
+                                      if(ui_clicked(48,y,540,20)&&!fs[i].is_dir) str_cp(selected_pkg,fs[i].name);
                                       r++;
                                   }
                               } else {
-                                  txt(56,88,http_host,0x22D3EE);
-                                  for(int i=0;i<http_entry_count;i++){
-                                      int y=114+i*30; rect(56,y,528,24,0x0F172A); txt(66,y+8,http_entries[i],0xFFFFFF);
-                                      if(ui_clicked(56,y,528,24)){
-                                          if(ends_ci(http_entries[i],".DY")){ str_cp(pkg_name,http_entries[i]); active_app=6; }
-                                          else render_doc_content(http_entries[i],http_res);
-                                      }
+                                  txt(48,120,"Router LAN Link: http://192.168.8.1",0x22D3EE);
+                                  rect(48,150,220,34,0x0284C7); txt(66,164,"OPEN IN BROWSER",0xFFFFFF);
+                                  if(ui_clicked(48,150,220,34)){ browser_open_req=1; app_open(8); }
+                              }
+                          } else if(active_app==1){ // Notes
+                              rect(48,82,544,264,0x0F172A); txt(60,96,note_buf,0xFFFFFF);
+                          } else if(active_app==2){ // Calculator
+                              rect(48,96,120,36,0x334155); txt(84,110,"ADD 10",0xFFFFFF); if(ui_clicked(48,96,120,36)) calc_val+=10;
+                              rect(180,96,120,36,0x334155); txt(216,110,"RESET",0xFFFFFF); if(ui_clicked(180,96,120,36)) calc_val=0;
+                              txt(48,156,calc_val?"UPDATED":"VALUE: 0",0x4ADE80);
+                          } else if(active_app==3){ // Terminal
+                              txt(48,90,term_log,0xFFFFFF);
+                              rect(48,332,544,34,0x0F172A); txt(60,346,term_cmd,0xFFFFFF);
+                          } else if(active_app==4){ // Settings
+                              rect(48,92,250,36,wifi_on&&!airplane_on?0x16A34A:0x334155); txt(64,106,wifi_on&&!airplane_on?"WI-FI: ON":"WI-FI: OFF",0xFFFFFF); if(ui_clicked(48,92,250,36)&&!airplane_on) wifi_on=!wifi_on;
+                              rect(316,92,250,36,bt_on&&!airplane_on?0x2563EB:0x334155); txt(332,106,bt_on&&!airplane_on?"BLUETOOTH: ON":"BLUETOOTH: OFF",0xFFFFFF); if(ui_clicked(316,92,250,36)&&!airplane_on) bt_on=!bt_on;
+                              rect(48,140,250,36,airplane_on?0xD97706:0x334155); txt(64,154,airplane_on?"AIRPLANE: ON":"AIRPLANE: OFF",0xFFFFFF); if(ui_clicked(48,140,250,36)) airplane_on=!airplane_on;
+                              rect(316,140,250,36,sound_on?0x16A34A:0x334155); txt(332,154,sound_on?"SOUND: ON":"SOUND: OFF",0xFFFFFF); if(ui_clicked(316,140,250,36)) sound_on=!sound_on;
+                          } else if(active_app==5){ // Package Installer
+                              rect(48,92,200,36,0x0284C7); txt(66,106,"CHOOSE .DY FILE",0xFFFFFF); if(ui_clicked(48,92,200,36)) picker_open=!picker_open;
+                              txt(264,106,selected_pkg[0]?selected_pkg:"NONE",0xFFFFFF);
+                              rect(48,142,200,36,0x16A34A); txt(78,156,"INSTALL .DY",0xFFFFFF); if(ui_clicked(48,142,200,36)) install_selected_dy();
+                              txt(48,196,pkg_msg,0x4ADE80);
+                              if(picker_open){
+                                  int y=228;
+                                  for(int i=0;i<48;i++) if(fs[i].used&&!fs[i].is_dir&&ends_ci(fs[i].name,".DY")){
+                                      rect(48,y,320,24,0x0F172A); txt(60,y+8,fs[i].name,0xFFFFFF);
+                                      if(ui_clicked(48,y,320,24)){ str_cp(selected_pkg,fs[i].name); picker_open=0; }
+                                      y+=28;
                                   }
                               }
-                          } else if(active_app==2){
-                              txt(56,56,"NOTES",0x38BDF8); rect(56,84,528,220,0x0F172A); txt(68,100,note_buf,0xFFFFFF);
-                              rect(56,320,120,34,0x16A34A); txt(98,334,"SAVE",0xFFFFFF); if(ui_clicked(56,320,120,34)) ata_write_lba1();
-                          } else if(active_app==3){
-                              txt(56,56,"CALCULATOR",0xFB923C); txt(56,96,"VAL:",0xFFFFFF);
-                              rect(56,130,90,34,0x334155); txt(92,144,"+5",0xFFFFFF); if(ui_clicked(56,130,90,34)) calc_val+=5;
-                          } else if(active_app==4){
-                              txt(56,56,"TERMINAL",0x4ADE80); txt(56,92,term_log,0xFFFFFF);
-                              rect(56,310,420,34,0x0F172A); txt(68,324,term_cmd,0xFFFFFF);
-                              rect(486,310,98,34,0x2563EB); txt(522,324,"RUN",0xFFFFFF); if(ui_clicked(486,310,98,34)) exec_term();
-                          } else if(active_app==5){
-                              txt(56,56,"SETTINGS",0x38BDF8);
-                              rect(56,90,260,36,0x111827); txt(70,104,sound_on?"SOUND: ON":"SOUND: OFF",0xFFFFFF); if(ui_clicked(56,90,260,36)) sound_on=!sound_on;
-                              rect(328,90,260,36,0x111827); txt(342,104,dst_on?"TIME +1H: ON":"TIME +1H: OFF",0xFFFFFF); if(ui_clicked(328,90,260,36)) dst_on=!dst_on;
-                              rect(56,138,260,36,0x111827); txt(70,152,langs[lang_sel%24],0xFFFFFF); if(ui_clicked(56,138,260,36)) lang_sel=(lang_sel+1)%24;
-                              rect(328,138,260,36,0x111827); txt(342,152,countries[country_sel%8].name,0xFFFFFF); if(ui_clicked(328,138,260,36)) country_sel=(country_sel+1)%8;
-                              rect(56,186,260,36,0x2563EB); txt(70,200,"SAVE TO ATA LBA1",0xFFFFFF); if(ui_clicked(56,186,260,36)) ata_write_lba1();
-                          } else if(active_app==6){
-                              txt(56,56,"PACKAGE INSTALLER (.DY)",0x4ADE80);
-                              rect(56,94,360,34,0x0F172A); txt(68,108,pkg_name,0xFFFFFF);
-                              rect(426,94,158,34,0x16A34A); txt(454,108,"INSTALL",0xFFFFFF);
-                              if(ui_clicked(426,94,158,34)){ fs_add("/data/apps",pkg_name,"DY_INSTALLED",0); str_cp(pkg_status,"INSTALLED TO /data/apps"); beep(1046,70000); }
-                              txt(56,148,pkg_status,0x38BDF8);
-                          } else if(active_app==7){
-                              txt(56,56,"HTTP CLIENT (ROUTER)",0x22D3EE);
-                              txt(56,92,http_host,0xFFFFFF); txt(56,124,http_res,0x4ADE80);
-                              rect(56,166,240,36,0x0284C7); txt(76,180,"OPEN IN FILES HTTP",0xFFFFFF);
-                              if(ui_clicked(56,166,240,36)){ active_app=1; files_tab=1; viewer_open=0; http_parse_index(http_res); }
+                          } else if(active_app==6){ // System Info
+                              txt(48,96,"SYSTEM: DYANO OS 1.0",0xFFFFFF);
+                              txt(48,124,"ACCOUNT: ADMINISTRATION",0x38BDF8);
+                              txt(48,152,has_disk?"DISK: CONNECTED":"DISK: NOT CONNECTED",0x4ADE80);
+                              txt(48,180,setup_done?"SETUP: COMPLETED":"SETUP: PENDING",0xFFFFFF);
+                          } else if(active_app==7){ // Task Manager
+                              int row=0;
+                              for(int i=0;i<16;i++) if(apps[i].used){
+                                  int y=88+row*28; if(y>350) break;
+                                  rect(48,y,544,24,0x0F172A);
+                                  txt(58,y+8,apps[i].name,0xFFFFFF);
+                                  txt(260,y+8,apps[i].running?"RUNNING":"STOPPED",apps[i].running?0x4ADE80:0x94A3B8);
+                                  rect(476,y+2,108,20,0x7F1D1D); txt(508,y+8,"STOP",0xFFFFFF);
+                                  if(ui_clicked(476,y+2,108,20)) app_stop(i);
+                                  row++;
+                              }
+                          } else if(active_app==8){ // Browser
+                              txt(48,80,"WELCOME TO DYANO BROWSER",0x38BDF8);
+                              txt(48,98,"SUPPORTS: SIMPLE TEXT, LAN LINK http://192.168.8.1",0x94A3B8);
+                              rect(48,118,540,28,0x0F172A); border(48,118,540,28,0x38BDF8);
+                              txt(58,129,router_url,0xFFFFFF);
+                              rect(48,158,540,216,0x0B1220); border(48,158,540,216,0x334155);
+                              txt(64,178,browser_open_req?"TARGET: http://192.168.8.1":"READY FOR http://192.168.8.1",0x22D3EE);
+                              txt(64,204,"FULL HTML/CSS/JS NETWORK STACK IS NOT ENABLED YET.",0xF59E0B);
+                          } else {
+                              txt(48,98,"INSTALLED .DY APP",0x4ADE80);
+                              txt(48,128,apps[active_app].name,0xFFFFFF);
                           }
                       }
 
-                      rect(120,414,400,56,0x111827); border(120,414,400,56,0x38BDF8);
-                      const char* labels[4]={"FILES","NOTES","CALC","TERM"};
-                      for(int i=0;i<4;i++){ int x=134+i*76; rect(x,424,68,36,active_app==i+1?0x2563EB:0x1E293B); txt(x+12,438,labels[i],0xFFFFFF); if(ui_clicked(x,424,68,36)){ all_open=0; viewer_open=0; active_app=i+1; } }
-                      rect(438,424,68,36,all_open?0x2563EB:0x334155); txt(460,438,"ALL",0xFFFFFF); if(ui_clicked(438,424,68,36)) all_open=!all_open;
+                      /* Taskbar + ALL launcher */
+                      rect(40,414,560,56,0x111827); border(40,414,560,56,0x38BDF8);
+                      rect(52,424,96,36,0x1E293B); txt(74,438,"Files",0xFFFFFF); if(ui_clicked(52,424,96,36)) app_open(0);
+                      rect(156,424,112,36,0x1E293B); txt(172,438,"Settings",0xFFFFFF); if(ui_clicked(156,424,112,36)) app_open(4);
+                      rect(276,424,124,36,0x1E293B); txt(290,438,"Task Mgr",0xFFFFFF); if(ui_clicked(276,424,124,36)) app_open(7);
+                      rect(492,424,96,36,launcher_open?0x2563EB:0x334155); txt(526,438,"ALL",0xFFFFFF); if(ui_clicked(492,424,96,36)) launcher_open=!launcher_open;
 
-                      if(all_open){
-                          rect(320,256,284,148,0x0F172A); border(320,256,284,148,0x38BDF8);
-                          rect(334,272,124,34,0x1E293B); txt(346,286,"SETTINGS",0xFFFFFF); if(ui_clicked(334,272,124,34)){ active_app=5; all_open=0; }
-                          rect(466,272,124,34,0x1E293B); txt(476,286,"PKG .DY",0xFFFFFF); if(ui_clicked(466,272,124,34)){ active_app=6; all_open=0; }
-                          rect(334,316,124,34,0x1E293B); txt(346,330,"HTTP NET",0xFFFFFF); if(ui_clicked(334,316,124,34)){ active_app=7; all_open=0; }
-                          rect(466,316,124,34,0x7F1D1D); txt(484,330,"BOOT MENU",0xFFFFFF); if(ui_clicked(466,316,124,34)){ mode=2; all_open=0; }
+                      if(launcher_open){
+                          rect(180,76,420,324,0x0B1220); border(180,76,420,324,0x38BDF8);
+                          txt(196,90,"ALL APPLICATIONS",0x38BDF8);
+                          int idx_draw=0;
+                          for(int i=0;i<16;i++) if(apps[i].used){
+                              int x=196+(idx_draw%2)*198, y=114+(idx_draw/2)*36;
+                              if(y>356) break;
+                              rect(x,y,190,30,apps[i].installed?0x14532D:0x1E293B);
+                              txt(x+10,y+11,apps[i].name,0xFFFFFF);
+                              if(ui_clicked(x,y,190,30)) app_open(i);
+                              idx_draw++;
+                          }
                       }
                   }
 
+                  if(prev_mx>=0&&prev_my>=0) rect(prev_mx,prev_my,10,10,0x0F172A);
                   rect(mx,my,8,8,0xFFFFFF); rect(mx+1,my+1,6,6,0x090D16);
-                  spin_delay(4000);
+                  prev_mx=mx; prev_my=my;
+                  spin_delay(3500);
               }
           }
           EOF
 
-      - name: Build ISO
+      - name: Build ISO and separate dyano-app-maker.dy package
         run: |
           nasm -f elf32 src/boot.asm -o src/boot.o
           gcc -m32 -ffreestanding -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c src/kernel.c -o src/kernel.o
@@ -525,16 +497,31 @@ jobs:
           cat <<'EOF' > iso/boot/grub/grub.cfg
           set default=0
           set timeout=5
-          menuentry "Dyano OS" { multiboot /boot/dyano.bin boot=os; boot }
-          menuentry "Dyano Recovery" { multiboot /boot/dyano.bin boot=recovery; boot }
-          menuentry "Dyano Boot Menu" { multiboot /boot/dyano.bin boot=menu; boot }
+          menuentry "Dyano OS 1.0" { multiboot /boot/dyano.bin boot=os; boot }
+          menuentry "Dyano OS 1.0 Recovery" { multiboot /boot/dyano.bin boot=recovery; boot }
           EOF
 
-          grub-mkrescue -o dyano-os.iso iso
-          ls -lh dyano-os.iso
+          grub-mkrescue -o dist/dyano-os.iso iso
 
-      - name: Upload ISO
+          cat <<'EOF' > dist/dyano-app-maker.dy
+          DYPKG_FORMAT=1
+          APP_ID=com.dyano.appmaker
+          APP_NAME=Dyano App Maker
+          VERSION=1.0
+          MODE=VISUAL_BLOCKS_EASY
+          OUTPUT_EXT=.DY
+          EOF
+
+          ls -lh dist/dyano-os.iso dist/dyano-app-maker.dy
+
+      - name: Upload Dyano OS 1.0 ISO
         uses: actions/upload-artifact@v4
         with:
-          name: dyano-os-iso
-          path: dyano-os.iso
+          name: dyano-os-1.0-iso
+          path: dist/dyano-os.iso
+
+      - name: Upload Dyano App Maker (.dy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dyano-app-maker-dy
+          path: dist/dyano-app-maker.dy
