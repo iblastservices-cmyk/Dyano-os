@@ -1,4 +1,4 @@
-name: Build Dyano OS Full ISO (HTML CSS JS DY)
+name: Build Dyano OS Full ISO (Zero Compile Errors)
 
 on:
   workflow_dispatch:
@@ -143,7 +143,6 @@ jobs:
           static char user_name[16] = "HAZEM", user_pass[16] = "1234", lock_in[16] = "";
           static char cur_dir[24] = "/storage/home";
           static fs_node_t fs[32];
-          static int cur_file = -1;
           static char note_buf[192] = "READY";
           static char viewer_title[32] = "";
           static char viewer_kind[16] = "";
@@ -188,8 +187,9 @@ jobs:
           static void rtc_now(int* hh,int* mm){
               int g=0; while((cmos(0x0A)&0x80)&&g++<10000){}
               int h=bcd(cmos(0x04)), m=bcd(cmos(0x02));
-              int tot=h*60+m+countries[country_sel].tz_h*60+countries[country_sel].tz_m+(dst_on?60:0);
-              while(tot<0) tot+=1440; while(tot>=1440) tot-=1440;
+              int tot=h*60+m+countries[country_sel%8].tz_h*60+countries[country_sel%8].tz_m+(dst_on?60:0);
+              while(tot<0) tot+=1440;
+              while(tot>=1440) tot-=1440;
               *hh=tot/60; *mm=tot%60;
           }
 
@@ -226,7 +226,7 @@ jobs:
               if(!has_ata) return 0;
               uint8_t sec[512]; for(int i=0;i<512;i++) sec[i]=0;
               sec[0]='D'; sec[1]='Y'; sec[2]='N'; sec[3]='O';
-              sec[4]=(uint8_t)lang_sel; sec[5]=(uint8_t)country_sel; sec[6]=(uint8_t)dst_on; sec[7]=(uint8_t)pass_on;
+              sec[4]=(uint8_t)(lang_sel%24); sec[5]=(uint8_t)(country_sel%8); sec[6]=(uint8_t)dst_on; sec[7]=(uint8_t)pass_on;
               for(int i=0;i<15&&user_name[i];i++) sec[16+i]=(uint8_t)user_name[i];
               for(int i=0;i<15&&user_pass[i];i++) sec[32+i]=(uint8_t)user_pass[i];
               uint32_t t=100000; while(t--&&(inb(ATA_CMD_STATUS)&0x80)){}
@@ -274,7 +274,6 @@ jobs:
                   for(int i=0;fs[idx].name[i]&&k<22;i++) next[k++]=fs[idx].name[i];
                   next[k]=0; str_cp(cur_dir,next); return;
               }
-              cur_file=idx;
               render_doc_content(fs[idx].name,fs[idx].body);
               if(ends_ci(fs[idx].name,".DY")){ str_cp(pkg_status,"LOADED .DY READY TO INSTALL"); }
           }
@@ -429,7 +428,7 @@ jobs:
                   } else {
                       rect(0,0,640,480,0x0F172A);
                       rect(0,0,640,28,0x0B1220); blit_logo(6,3,22,22);
-                      txt(34,11,user_name,0x38BDF8); txt(160,11,countries[country_sel].name,0xFFFFFF); txt(304,11,rtc_clock_str,0x4ADE80);
+                      txt(34,11,user_name,0x38BDF8); txt(160,11,countries[country_sel%8].name,0xFFFFFF); txt(304,11,rtc_clock_str,0x4ADE80);
                       rect(520,5,108,18,0x334155); txt(554,11,"LOCK",0xFFFFFF); if(ui_clicked(520,5,108,18)) locked=1;
 
                       if(active_app>0){
@@ -480,8 +479,8 @@ jobs:
                               txt(56,56,"SETTINGS",0x38BDF8);
                               rect(56,90,260,36,0x111827); txt(70,104,sound_on?"SOUND: ON":"SOUND: OFF",0xFFFFFF); if(ui_clicked(56,90,260,36)) sound_on=!sound_on;
                               rect(328,90,260,36,0x111827); txt(342,104,dst_on?"TIME +1H: ON":"TIME +1H: OFF",0xFFFFFF); if(ui_clicked(328,90,260,36)) dst_on=!dst_on;
-                              rect(56,138,260,36,0x111827); txt(70,152,langs[lang_sel].name,0xFFFFFF); if(ui_clicked(56,138,260,36)) lang_sel=(lang_sel+1)%24;
-                              rect(328,138,260,36,0x111827); txt(342,152,countries[country_sel].name,0xFFFFFF); if(ui_clicked(328,138,260,36)) country_sel=(country_sel+1)%8;
+                              rect(56,138,260,36,0x111827); txt(70,152,langs[lang_sel%24],0xFFFFFF); if(ui_clicked(56,138,260,36)) lang_sel=(lang_sel+1)%24;
+                              rect(328,138,260,36,0x111827); txt(342,152,countries[country_sel%8].name,0xFFFFFF); if(ui_clicked(328,138,260,36)) country_sel=(country_sel+1)%8;
                               rect(56,186,260,36,0x2563EB); txt(70,200,"SAVE TO ATA LBA1",0xFFFFFF); if(ui_clicked(56,186,260,36)) ata_write_lba1();
                           } else if(active_app==6){
                               txt(56,56,"PACKAGE INSTALLER (.DY)",0x4ADE80);
@@ -520,7 +519,7 @@ jobs:
       - name: Build ISO
         run: |
           nasm -f elf32 src/boot.asm -o src/boot.o
-          gcc -m32 -ffreestanding -O2 -Wall -Wextra -Wno-unused-parameter -c src/kernel.c -o src/kernel.o
+          gcc -m32 -ffreestanding -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c src/kernel.c -o src/kernel.o
           ld -m elf_i386 -T src/linker.ld src/boot.o src/kernel.o -o iso/boot/dyano.bin
 
           cat <<'EOF' > iso/boot/grub/grub.cfg
